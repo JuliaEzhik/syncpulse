@@ -48,7 +48,73 @@ const SOURCE_LABELS = {
   cursor: 'Cursor',
   claude: 'Claude',
   manual: 'Manual Sync',
+  other: 'Other AI',
 };
+
+/**
+ * Shared work-session sync pipeline used by BOTH:
+ * - Primary MCP & Rovo action: `sync_work_session`
+ * - Jira UI "Paste AI Chat Summary" box (`parseChatSummary` resolver)
+ *
+ * Fetches active sprint/backlog tickets, splits `workSummary` into individual
+ * work items, runs our server-side ticket matcher + strict Done guardrail,
+ * saves each proposal to Forge KVS without mutating Jira, and returns a concise
+ * summary for the AI assistant or UI.
+ */
+async function syncWorkSession(
+  { projectKey, workSummary, sourceTool = 'other', date = null },
+  { allowAppFallback = false } = {}
+) {
+  const safeProject = sanitizeProjectKey(projectKey);
+  const rawSummary = String(workSummary || '').trim();
+  if (!rawSummary) {
+    throw new Error('workSummary is required (plain text or bullet points of today\'s work).');
+  }
+
+  const normalizedSource = ['copilot', 'cursor', 'claude', 'manual', 'other'].includes(
+    String(sourceTool || '').trim().toLowerCase()
+  )
+    ? String(sourceTool).trim().toLowerCase()
+    : 'other';
+
+  const dateKey = getDateKey(date);
+  const { tickets } = await fetchActiveTickets(safeProject, { allowAppFallback });
+  const proposals = parseChatSummaryToProposals(
+    rawSummary,
+    tickets,
+    normalizedSource,
+    safeProject
+  );
+
+  const created = [];
+  for (const proposal of proposals) {
+    const saved = await saveProposedUpdateRecord({ ...proposal, date: dateKey });
+    created.push(saved);
+  }
+
+  const matchedKeys = Array.from(
+    new Set(created.map((p) => p.matchedTicketKey).filter(Boolean))
+  );
+  const untrackedCount = created.filter((p) => !p.matchedTicketKey).length;
+
+  const matchedSummary =
+    matchedKeys.length > 0
+      ? `matched ${matchedKeys.join(', ')}`
+      : 'no existing tickets matched';
+  const untrackedSummary =
+    untrackedCount > 0 ? `, ${untrackedCount} untracked (create ticket)` : '';
+
+  return {
+    ok: true,
+    projectKey: safeProject,
+    date: dateKey,
+    queuedCount: created.length,
+    matchedKeys,
+    untrackedCount,
+    proposals: created,
+    message: `Queued ${created.length} proposed update(s) in SyncPulse Daily Sync for ${safeProject} (${matchedSummary}${untrackedSummary}). Jira was NOT modified — open Jira project ${safeProject} → Daily Sync to review and approve.`,
+  };
+}
 
 /**
  * Core service: returns today's pending updates enriched with live Jira issue
@@ -277,6 +343,46 @@ async function applyApprovedUpdate(
 // ============================================================================
 // 1. FORGE MCP & ROVO AGENT ACTIONS (exposed via `rovo:mcp` and `rovo:agent`)
 // ============================================================================
+
+/**
+ * Primary MCP / Rovo Action: `sync_work_session`
+ * Accepts a plain-text or bulleted summary of today's work, matches it server-side
+ * against active Jira tickets with the strict Done guardrail, and queues proposals
+ * into Forge KVS for human review in Daily Sync. Never mutates Jira directly.
+ */
+export async function syncWorkSessionAction(payload) {
+  try {
+    const result = await syncWorkSession(
+      {
+        projectKey: payload?.projectKey,
+        workSummary: payload?.workSummary,
+        sourceTool: payload?.sourceTool,
+        date: payload?.date,
+      },
+      { allowAppFallback: true }
+    );
+
+    return {
+      ok: true,
+      projectKey: result.projectKey,
+      date: result.date,
+      queuedCount: result.queuedCount,
+      matchedKeys: result.matchedKeys,
+      untrackedCount: result.untrackedCount,
+      proposals: result.proposals.map((p) => ({
+        updateId: p.id,
+        matchedTicketKey: p.matchedTicketKey,
+        candidateTickets: p.candidateTickets,
+        proposedAction: p.proposedAction,
+        proposedTitle: p.proposedTitle,
+        confidence: p.confidence,
+      })),
+      message: result.message,
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Failed to sync work session.' };
+  }
+}
 
 /**
  * MCP / Rovo Action: `get-active-tickets`
@@ -746,32 +852,35 @@ resolver.define('loadDemoData', async (req) => {
 });
 
 /**
- * Judge testing helper: parses a pasted AI chat summary against real open Jira
- * tickets in this project using our keyword/entity matcher + strict classification
- * guardrails, and queues the resulting proposals into the Daily Sync inbox.
+ * Judge testing helper: reuses the exact same `syncWorkSession` pipeline as the
+ * live `sync_work_session` MCP tool so UI testing and MCP calls share one code path.
  */
 resolver.define('parseChatSummary', async (req) => {
   const projectKey = resolveProjectKey(req);
-  const { chatText, sourceTool = 'cursor', date } = req.payload || {};
-  if (!String(chatText || '').trim()) {
-    throw new Error('Paste an AI chat summary first.');
-  }
+  const { chatText, workSummary, sourceTool = 'cursor', date } = req.payload || {};
+  return await syncWorkSession(
+    {
+      projectKey,
+      workSummary: workSummary ?? chatText,
+      sourceTool,
+      date,
+    },
+    { allowAppFallback: false }
+  );
+});
 
-  const dateKey = getDateKey(date);
-  const { tickets } = await fetchActiveTickets(projectKey, { allowAppFallback: false });
-  const proposals = parseChatSummaryToProposals(chatText, tickets, sourceTool, projectKey);
-
-  const created = [];
-  for (const proposal of proposals) {
-    const saved = await saveProposedUpdateRecord({ ...proposal, date: dateKey });
-    created.push(saved);
-  }
-
-  return {
-    ok: true,
-    queuedCount: created.length,
-    proposals: created,
-  };
+resolver.define('syncWorkSession', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  const { workSummary, chatText, sourceTool = 'cursor', date } = req.payload || {};
+  return await syncWorkSession(
+    {
+      projectKey,
+      workSummary: workSummary ?? chatText,
+      sourceTool,
+      date,
+    },
+    { allowAppFallback: false }
+  );
 });
 
 export const handler = resolver.getDefinitions();

@@ -9,7 +9,7 @@
  */
 import { kvs, WhereConditions } from '@forge/kvs';
 
-export const ALLOWED_SOURCES = ['copilot', 'cursor', 'claude', 'manual'];
+export const ALLOWED_SOURCES = ['copilot', 'cursor', 'claude', 'manual', 'other'];
 export const ALLOWED_ACTIONS = [
   'transition_done',
   'keep_in_progress',

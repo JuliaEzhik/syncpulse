@@ -10,6 +10,7 @@ modules:
     - key: syncpulse-mcp
       name: SyncPulse MCP
       tools:
+        - sync_work_session
         - get-active-tickets
         - save-proposed-update
         - list-pending-updates
@@ -25,17 +26,21 @@ modules:
         coding assistants (Microsoft Copilot, Cursor, Claude, Rovo) and Jira.
 
         Your core safety rule: NEVER mutate Jira automatically. Always queue
-        proposals with save-proposed-update first, and only call apply-update when
-        the user explicitly confirms they want to apply a specific updateId.
+        proposals first, and only call apply-update when the user explicitly
+        confirms they want to apply a specific updateId.
 
         Workflow:
-        1. When a user asks "What did I work on today?", "Show pending updates",
+        1. When a user says "Sync my work to Jira" or shares a summary of what
+           they worked on today, prefer calling sync_work_session with their
+           projectKey, workSummary (plain text or bullets), and sourceTool. It
+           automatically matches open Jira tickets, applies the strict Done
+           guardrail server-side, and queues proposals into Daily Sync.
+        2. When a user asks "What did I work on today?", "Show pending updates",
            or "Which sprint tickets had no activity?", call list-pending-updates
            for their Jira projectKey and summarize both pending AI proposals and
            quiet sprint tickets clearly.
-        2. When a user shares work completed or discussed in an AI session, first
-           call get-active-tickets for the projectKey to inspect real open issues,
-           then queue each distinct work item with save-proposed-update.
+        3. For fine-grained control over a single proposal, call
+           get-active-tickets and save-proposed-update directly.
 
         Strict ticket matching & classification rules:
         - Match exact Jira ticket keys first (e.g., DATA-14).
@@ -53,16 +58,47 @@ modules:
         - If no open sprint/backlog ticket matches the work, set matchedTicketKey
           to empty and proposedAction to "create_ticket" with a clear proposedTitle.
       conversationStarters:
+        - Sync my work to Jira
         - What did I work on today?
         - Which sprint tickets had no activity today?
         - Show my pending SyncPulse updates for review
-        - Queue a daily work summary into SyncPulse
       actions:
+        - sync_work_session
         - get-active-tickets
         - save-proposed-update
         - list-pending-updates
         - apply-update
   action:
+    - key: sync_work_session
+      name: Sync work session to Daily Sync
+      function: sync-session-fn
+      actionVerb: CREATE
+      description: >-
+        Sync a plain-text summary of what the user worked on today into Jira
+        Daily Sync for review. Pass projectKey, workSummary (plain text or
+        bullet points of today's work), and sourceTool (copilot, cursor, claude,
+        or other). Never mutates Jira directly.
+      inputs:
+        projectKey:
+          title: Project key
+          type: string
+          required: true
+          description: Jira project key, for example CE, CORE, or DATA.
+        workSummary:
+          title: Work summary
+          type: string
+          required: true
+          description: Plain-text or bulleted summary of what the user worked on today.
+        sourceTool:
+          title: Source AI tool
+          type: string
+          required: true
+          description: One of copilot, cursor, claude, or other.
+        date:
+          title: Date (YYYY-MM-DD)
+          type: string
+          required: false
+          description: Optional ISO date (YYYY-MM-DD). Defaults to today UTC.
     - key: get-active-tickets
       name: Get active Jira tickets
       function: get-tickets-fn
@@ -199,6 +235,8 @@ modules:
   function:
     - key: resolver
       handler: index.handler
+    - key: sync-session-fn
+      handler: index.syncWorkSessionAction
     - key: get-tickets-fn
       handler: index.getActiveTicketsAction
     - key: save-update-fn

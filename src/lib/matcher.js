@@ -1,11 +1,11 @@
 /**
- * Lightweight keyword/entity matcher & demo data generator for SyncPulse.
+ * Server-side work session splitter, keyword/entity matcher, strict Done
+ * classifier, and Data Engineer demo builder for SyncPulse.
  *
- * Used by:
- * 1. The UI "Paste AI Chat Summary" judge testing box — matches natural-language
- *    AI work summaries against real open Jira issues in the current project.
- * 2. The "Load Data Engineer Demo" button — seeds 3 realistic proposals bound to
- *    real open tickets in the current Jira project so judges can approve them live.
+ * Shared by BOTH:
+ * 1. The primary `sync_work_session` MCP & Rovo action
+ * 2. The Jira UI "Paste AI Chat Summary" box
+ * so MCP clients and UI testing run the exact same matching & guardrail code path.
  */
 
 const STOP_WORDS = new Set([
@@ -18,39 +18,59 @@ const STOP_WORDS = new Set([
   'summary', 'assistant', 'project', 'team', 'code', 'file', 'files', 'changes',
 ]);
 
-// Broad infra/platform words count less than specific domain/feature keywords
+// Broad platform/generic words carry lower weight than specific feature/entity terms
 const GENERIC_TECH_WORDS = new Set([
   'snowflake', 'warehouse', 'database', 'table', 'data', 'model', 'pipeline',
   'service', 'server', 'cloud', 'api', 'query', 'test', 'tests', 'bug', 'fix',
-  'fixed', 'issue', 'error', 'logs', 'prod', 'production', 'staging', 'dbt',
+  'fixed', 'issue', 'error', 'logs', 'prod', 'production', 'staging',
 ]);
+
+// Recognized domain tool & artifact terms that get boosted when BOTH work item & ticket mention them
+const DOMAIN_TOOLS_REGEX =
+  /\b(dbt|sql|power\s*bi|powerbi|airflow|looker|tableau|bigquery|redshift|spark|kafka|dag|dags|dashboard|dashboards|etl|elt|sla|webhook|oauth|mcp|rovo)\b/gi;
 
 // Explicit completion signals required before proposing `transition_done`
 const COMPLETION_REGEX =
-  /\b(fixed|merged|deployed|tested|finished|resolved|shipped|completed|closed|passed|verified|pr\s*#?\d+\s*merged|all\s+tests\s+pass(ed|ing)?|ready\s+for\s+release|rolled\s+out)\b/i;
+  /\b(fixed|merged|deployed|shipped|finished|completed|resolved|tests?\s+pass(ed|ing)?|all\s+[\w\s-]{0,20}tests?\s+pass(ed|ing)?|pr\s*#?\d+\s*merged|verified|rolled\s+out)\b/i;
 
-// Signals that the snippet is ONLY brainstorming / exploration / questions
-const BRAINSTORM_REGEX =
-  /\b(brainstorm(ing|ed)?|explor(e|ing|ed)|research(ing|ed)?|consider(ing)?|compar(e|ing)|question(s)?|wondering|should\s+we|not\s+implemented|haven't\s+implemented|haven't\s+started|didn't\s+change|thinking\s+about|evaluating|pros\s+and\s+cons|trade-?offs?|ideas?\s+for)\b/i;
+// Exploration / question signals — NEVER allow `transition_done`
+const EXPLORATION_REGEX =
+  /\b(explor(e|ed|ing)|research(ed|ing)?|asked|how\s+to|brainstorm(ed|ing)?|consider(ed|ing)?|compar(e|ed|ing)|question(s)?|wondering|should\s+we|thinking\s+about|evaluating|pros\s+and\s+cons|trade-?offs?|ideas?\s+for)\b/i;
 
-// Signals of ongoing active implementation work (not yet completed)
-const IN_PROGRESS_REGEX =
-  /\b(implementing|debugging|investigating|building|refactoring|writing|drafting|started|in\s+progress|wip|partially|halfway|continuing|next\s+step|still\s+need|working\s+on|triag(ed|ing))\b/i;
+// Ongoing active work signals — propose `keep_in_progress`, NEVER `transition_done`
+const ONGOING_WORK_REGEX =
+  /\b(debugging|investigating|started|working\s+on|implementing|building|refactoring|drafting|in\s+progress|wip|partially|halfway|continuing|next\s+step|still\s+need|triag(ed|ing))\b/i;
 
-// Matches explicit Jira issue keys like CORE-12, DATA-104
+// Negation / incomplete guards override incidental completion terms
+const EXPLICITLY_INCOMPLETE_REGEX =
+  /\b(haven't|have\s+not|not\s+yet|didn't|did\s+not|not\s+implemented|untested|still\s+wip|not\s+merged|not\s+deployed|not\s+fixed)\b/i;
+
+// Matches explicit Jira issue keys like CE-12, CORE-4, DATA-104
 const JIRA_KEY_REGEX = /\b([A-Z][A-Z0-9_]{1,15}-\d+)\b/g;
 
 // Matches technical entities like `fct_orders`, `dim_customer`, `revenue_mart_daily`, `v2.sql`
-const TECHNICAL_ENTITY_REGEX = /\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+|[a-z0-9_-]+\.(?:sql|py|js|jsx|ts|tsx|yml|yaml|dbt))\b/gi;
+const TECHNICAL_ENTITY_REGEX =
+  /\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+|[a-z0-9_-]+\.(?:sql|py|js|jsx|ts|tsx|yml|yaml|dbt))\b/gi;
 
 /**
- * Extracts normalized tokens and technical entities from text for semantic matching.
+ * Extracts normalized technical entities, domain tools, and content tokens from text.
  */
 function extractFeatures(text) {
   const raw = String(text || '');
+
   const entities = new Set();
   for (const match of raw.matchAll(TECHNICAL_ENTITY_REGEX)) {
     entities.add(match[1].toLowerCase());
+  }
+
+  const tools = new Set();
+  for (const match of raw.matchAll(DOMAIN_TOOLS_REGEX)) {
+    // Normalize "power bi" -> "powerbi", "dags" -> "dag", "dashboards" -> "dashboard"
+    const normalized = match[1]
+      .toLowerCase()
+      .replace(/\s+/g, '')
+      .replace(/s$/, '');
+    tools.add(normalized);
   }
 
   const tokens = new Set();
@@ -72,63 +92,85 @@ function extractFeatures(text) {
     }
   }
 
-  return { entities, tokens };
+  return { entities, tools, tokens };
 }
 
 /**
- * Splits a pasted AI chat summary into distinct work-item chunks.
+ * Splits a plain-text or bulleted work summary into individual work items.
+ * Handles:
+ * 1. Bulleted / numbered lists (`- `, `* `, `• `, `1. `)
+ * 2. Multi-line paragraphs (newline-separated items)
+ * 3. Single-paragraph multi-sentence summaries (split on sentence boundaries)
  */
-export function splitSummaryIntoItems(chatText) {
-  const normalized = String(chatText || '').trim();
+export function splitSummaryIntoItems(workSummary) {
+  const normalized = String(workSummary || '').replace(/\r\n/g, '\n').trim();
   if (!normalized) return [];
 
-  // Split by blank lines or bullet lines (`- `, `* `, `• `, `1. `)
-  const rawBlocks = normalized
-    .split(/\n\s*\n|(?=\n\s*(?:[-*•]|\d+[.)])\s+)/)
-    .map((block) => block.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim())
-    .filter((block) => block.length >= 8);
+  // Step 1: Split by blank lines or explicit bullet/list markers
+  const hasMultipleLines = normalized.includes('\n');
+  if (hasMultipleLines) {
+    const lines = normalized
+      .split(/\n+/)
+      .map((line) => line.replace(/^\s*(?:[-*•–—]|\d+[.)])\s+/, '').trim())
+      .filter((line) => line.length >= 8);
 
-  if (rawBlocks.length > 0) {
-    return rawBlocks.slice(0, 6);
+    if (lines.length > 0) {
+      return lines.slice(0, 8);
+    }
   }
-  return [normalized];
+
+  // Step 2: Single-line plain text — split on sentence boundaries if multiple distinct sentences exist
+  const cleanedSingle = normalized.replace(/^\s*(?:[-*•–—]|\d+[.)])\s+/, '').trim();
+  const sentences = cleanedSingle
+    .split(/(?<=[.!?])\s+(?=[A-Z0-9])/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 8);
+
+  if (sentences.length > 1) {
+    return sentences.slice(0, 8);
+  }
+
+  return cleanedSingle.length > 0 ? [cleanedSingle] : [];
 }
 
 /**
- * Classifies the proposed Jira action strictly following SyncPulse's safety rules:
- * - Never propose `transition_done` from brainstorming or questions alone.
- * - Only propose `transition_done` when an explicit completion signal is present.
- * - Untracked work (no matching ticket) always proposes `create_ticket`.
+ * Enforces SyncPulse's strict server-side Done classification guardrail:
+ * - Only set `transition_done` when explicit completion words appear AND the item
+ *   is not exploration, questions, ongoing work, or explicitly incomplete.
+ * - Ongoing work (`debugging`, `investigating`, `started`, `working on`) -> `keep_in_progress`.
+ * - Exploration / questions (`explored`, `researched`, `asked`, `how to`, `brainstorming`, `?`)
+ *   -> `comment_only`.
+ * - Untracked work (no matched ticket) -> `create_ticket`.
  */
 export function classifyProposedAction(text, hasMatchedTicket) {
   if (!hasMatchedTicket) {
     return 'create_ticket';
   }
 
-  const hasCompletion = COMPLETION_REGEX.test(text);
-  const hasBrainstorm = BRAINSTORM_REGEX.test(text) || /\?\s*$/.test(text.trim());
-  const hasInProgress = IN_PROGRESS_REGEX.test(text);
+  const snippet = String(text || '').trim();
+  const hasCompletion = COMPLETION_REGEX.test(snippet);
+  const hasExploration = EXPLORATION_REGEX.test(snippet) || /\?\s*$/.test(snippet);
+  const hasOngoing = ONGOING_WORK_REGEX.test(snippet);
+  const isIncomplete = EXPLICITLY_INCOMPLETE_REGEX.test(snippet);
 
-  // Guardrail: explicit "not implemented / haven't tested" overrides incidental completion words
-  const explicitlyIncomplete =
-    /\b(haven't|have\s+not|not\s+yet|didn't|did\s+not|not\s+implemented|untested|still\s+wip|not\s+merged)\b/i.test(
-      text
-    );
-
-  if (hasCompletion && !explicitlyIncomplete && !hasBrainstorm) {
+  // Strict Done guardrail: never Done if incomplete, exploratory/question, or still ongoing
+  if (hasCompletion && !isIncomplete && !hasExploration && !hasOngoing) {
     return 'transition_done';
   }
-  if (hasBrainstorm && !hasInProgress) {
-    return 'comment_only';
-  }
-  if (hasInProgress) {
+
+  if (hasOngoing) {
     return 'keep_in_progress';
   }
+
+  if (hasExploration) {
+    return 'comment_only';
+  }
+
   return 'comment_only';
 }
 
 /**
- * Builds a crisp Jira Task title for untracked work items.
+ * Builds a concise Jira Task title for untracked work items.
  */
 function buildUntrackedTitle(chunk) {
   const cleaned = chunk
@@ -136,18 +178,26 @@ function buildUntrackedTitle(chunk) {
     .replace(/\s+/g, ' ')
     .trim();
   const firstClause = cleaned.split(/[.!?;]/)[0].trim();
-  const title = firstClause.length > 90 ? `${firstClause.slice(0, 87).trim()}...` : firstClause;
-  return title ? title.charAt(0).toUpperCase() + title.slice(1) : 'Follow up on untracked AI work';
+  const title =
+    firstClause.length > 90 ? `${firstClause.slice(0, 87).trim()}...` : firstClause;
+  return title
+    ? title.charAt(0).toUpperCase() + title.slice(1)
+    : 'Follow up on untracked AI work';
 }
 
 /**
- * Matches a single AI summary chunk against real open Jira tickets in the project.
+ * Matches a single work item against real open Jira tickets in the project.
  */
-export function matchChunkToTickets(chunk, openTickets, sourceTool = 'cursor', projectKey = '') {
+export function matchChunkToTickets(
+  chunk,
+  openTickets,
+  sourceTool = 'cursor',
+  projectKey = ''
+) {
   const tickets = Array.isArray(openTickets) ? openTickets : [];
   const ticketByKey = new Map(tickets.map((t) => [t.key.toUpperCase(), t]));
 
-  // 1. Exact Jira key match takes top priority
+  // 1. Exact Jira ticket key match (e.g. CE-12) -> confidence: "high"
   const mentionedKeys = [];
   for (const match of chunk.matchAll(JIRA_KEY_REGEX)) {
     const key = match[1].toUpperCase();
@@ -168,11 +218,11 @@ export function matchChunkToTickets(chunk, openTickets, sourceTool = 'cursor', p
       proposedTitle: null,
       proposedComment: chunk.slice(0, 400),
       confidence: 'high',
-      evidenceQuote: chunk.slice(0, 220),
+      evidenceQuote: chunk.slice(0, 240),
     };
   }
 
-  // 2. Semantic entity & keyword overlap scoring
+  // 2. Semantic score across ticket summary, description, and labels
   const chunkFeatures = extractFeatures(chunk);
   const scored = tickets
     .map((ticket) => {
@@ -181,16 +231,21 @@ export function matchChunkToTickets(chunk, openTickets, sourceTool = 'cursor', p
 
       let score = 0;
       const matchedEntities = [];
+      const matchedTools = [];
       const matchedTokens = [];
 
+      // High-signal technical entity matches (table names, dbt models, filenames)
       for (const entity of chunkFeatures.entities) {
-        if (ticketFeatures.entities.has(entity) || ticketText.toLowerCase().includes(entity)) {
+        if (
+          ticketFeatures.entities.has(entity) ||
+          ticketText.toLowerCase().includes(entity)
+        ) {
           score += 8;
           matchedEntities.push(entity);
         }
       }
 
-      // Penalize when both sides name specific technical entities (e.g., revenue_mart_daily vs dim_customer) with zero entity overlap
+      // Penalize conflicting technical entities (e.g., revenue_mart_daily vs dim_customer)
       if (
         chunkFeatures.entities.size > 0 &&
         ticketFeatures.entities.size > 0 &&
@@ -199,6 +254,15 @@ export function matchChunkToTickets(chunk, openTickets, sourceTool = 'cursor', p
         score -= 4;
       }
 
+      // Boost matching domain tools/artifacts (dbt, SQL, Power BI, Airflow, dashboard)
+      for (const tool of chunkFeatures.tools) {
+        if (ticketFeatures.tools.has(tool)) {
+          score += 2.5;
+          matchedTools.push(tool);
+        }
+      }
+
+      // Content token overlap
       for (const token of chunkFeatures.tokens) {
         if (ticketFeatures.tokens.has(token)) {
           score += GENERIC_TECH_WORDS.has(token) ? 1 : 2.5;
@@ -210,6 +274,7 @@ export function matchChunkToTickets(chunk, openTickets, sourceTool = 'cursor', p
         ticket,
         score,
         matchedEntities,
+        matchedTools,
         matchedTokens,
       };
     })
@@ -226,25 +291,27 @@ export function matchChunkToTickets(chunk, openTickets, sourceTool = 'cursor', p
       proposedTitle: buildUntrackedTitle(chunk),
       proposedComment: chunk.slice(0, 400),
       confidence: 'high',
-      evidenceQuote: chunk.slice(0, 220),
+      evidenceQuote: chunk.slice(0, 240),
     };
   }
 
   const best = scored[0];
   const second = scored[1];
-  const candidates = scored.slice(1, 3).map((s) => s.ticket.key);
+  const hasCloseRunnerUp = Boolean(second && best.score - second.score <= 3);
 
-  let confidence = 'low';
-  if (best.score >= 8 || (best.matchedEntities.length > 0 && best.score >= 6)) {
+  let confidence = 'medium';
+  if (
+    !hasCloseRunnerUp &&
+    (best.score >= 9 || (best.matchedEntities.length > 0 && best.score >= 7))
+  ) {
     confidence = 'high';
-  } else if (best.score >= 4) {
-    confidence = 'medium';
+  } else if (best.score < 5.5) {
+    confidence = 'low';
   }
 
-  // If top two tickets are very close in score, downgrade high -> medium so the developer sees candidate switcher
-  if (confidence === 'high' && second && best.score - second.score <= 2) {
-    confidence = 'medium';
-  }
+  // Provide up to 2 alternative candidate keys whenever confidence is medium or low
+  const candidates =
+    confidence === 'high' ? [] : scored.slice(1, 3).map((s) => s.ticket.key);
 
   const proposedAction = classifyProposedAction(chunk, true);
 
@@ -252,33 +319,37 @@ export function matchChunkToTickets(chunk, openTickets, sourceTool = 'cursor', p
     projectKey,
     sourceTool,
     matchedTicketKey: best.ticket.key,
-    candidateTickets: confidence === 'high' ? [] : candidates,
+    candidateTickets: candidates,
     proposedAction,
     proposedTitle: null,
     proposedComment: chunk.slice(0, 400),
     confidence,
-    evidenceQuote: chunk.slice(0, 220),
+    evidenceQuote: chunk.slice(0, 240),
   };
 }
 
 /**
- * Parses a full pasted AI chat summary into one or more SyncPulse proposal payloads.
+ * Parses a full plain-text or bulleted AI work summary into SyncPulse proposals.
  */
-export function parseChatSummaryToProposals(chatText, openTickets, sourceTool, projectKey) {
-  const chunks = splitSummaryIntoItems(chatText);
+export function parseChatSummaryToProposals(
+  workSummary,
+  openTickets,
+  sourceTool,
+  projectKey
+) {
+  const chunks = splitSummaryIntoItems(workSummary);
   return chunks.map((chunk) =>
     matchChunkToTickets(chunk, openTickets, sourceTool, projectKey)
   );
 }
 
 /**
- * Builds the 3 realistic Data Engineer demo proposals tailored to the real open
- * tickets in the judge's Jira project so clicking "Approve" immediately updates Jira.
+ * Builds the 3 realistic Data Engineer demo proposals tailored to real open
+ * tickets in the current Jira project so judges can click Approve live.
  */
 export function buildDataEngineerDemoProposals(projectKey, openTickets = []) {
   const tickets = Array.isArray(openTickets) ? openTickets : [];
 
-  // Try to pick semantically relevant tickets if they exist, else bind to the top real open tickets
   const pickTicket = (regex, usedKeys) => {
     const byRegex = tickets.find(
       (t) =>
@@ -291,15 +362,12 @@ export function buildDataEngineerDemoProposals(projectKey, openTickets = []) {
 
   const used = new Set();
 
-  // Case 1: High-confidence Done on fct_orders duplicate fix
   const ordersTicket = pickTicket(/fct_orders|orders|duplicate|etl|pipeline|bug/i, used);
   if (ordersTicket) used.add(ordersTicket.key);
 
-  // Case 2: Medium-confidence brainstorming-only comment on dim_customer incremental dbt model
   const customerTicket = pickTicket(/dim_customer|customer|dbt|incremental|model/i, used);
   if (customerTicket) used.add(customerTicket.key);
 
-  // Up to 2 alternative candidates for the medium-confidence card so judges can test the switcher
   const candidatePool = tickets
     .filter((t) => t.key !== customerTicket?.key)
     .slice(0, 2)

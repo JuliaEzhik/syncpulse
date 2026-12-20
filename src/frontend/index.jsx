@@ -21,6 +21,7 @@ import ForgeReconciler, {
   HelperMessage,
   Inline,
   Label,
+  LinkButton,
   LoadingButton,
   Lozenge,
   SectionMessage,
@@ -86,11 +87,19 @@ const quietRowStyles = xcss({
 // Display metadata helpers
 // ============================================================================
 
+const MCP_SERVER_URL =
+  'https://mcp.atlassian.com/forge/037419aa-50b7-45e1-8c2f-db4d515d01ae';
+
+// Base64 of {"url":"https://mcp.atlassian.com/forge/037419aa-50b7-45e1-8c2f-db4d515d01ae"}
+const CURSOR_MCP_DEEPLINK =
+  'cursor://anysphere.cursor-deeplink/mcp/install?name=syncpulse&config=eyJ1cmwiOiJodHRwczovL21jcC5hdGxhc3NpYW4uY29tL2ZvcmdlLzAzNzQxOWFhLTUwYjctNDVlMS04YzJmLWRiNGQ1MTVkMDFhZSJ9';
+
 const SOURCE_META = {
   copilot: { label: 'Copilot', appearance: 'information' },
   cursor: { label: 'Cursor', appearance: 'discovery' },
   claude: { label: 'Claude', appearance: 'warning' },
   manual: { label: 'Manual', appearance: 'neutral' },
+  other: { label: 'Other AI', appearance: 'neutral' },
 };
 
 const CONFIDENCE_META = {
@@ -110,6 +119,7 @@ const SOURCE_OPTIONS = [
   { label: 'Cursor', value: 'cursor' },
   { label: 'Microsoft Copilot', value: 'copilot' },
   { label: 'Claude', value: 'claude' },
+  { label: 'Other AI', value: 'other' },
   { label: 'Manual', value: 'manual' },
 ];
 
@@ -152,6 +162,9 @@ const App = () => {
   const [reviewTime, setReviewTime] = useState('17:30');
   const [webhookUrl, setWebhookUrl] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
+
+  // Collapsible Connect AI panel state
+  const [connectAiOpen, setConnectAiOpen] = useState(false);
 
   // Collapsible Judge / Demo panel state
   const [demoPanelOpen, setDemoPanelOpen] = useState(false);
@@ -446,14 +459,17 @@ const App = () => {
       const res = await invoke('parseChatSummary', {
         projectKey,
         sourceTool: chatSource?.value || 'cursor',
+        workSummary: chatSummaryText,
         chatText: chatSummaryText,
         date: inbox?.date,
       });
       setChatSummaryText('');
       setFeedback({
         appearance: 'success',
-        title: `Queued ${res.queuedCount} proposal(s) from AI chat`,
-        message: 'Review the matched tickets, confidence levels, and comments below before approving.',
+        title: `Queued ${res.queuedCount} proposal(s) via sync_work_session`,
+        message:
+          res.message ||
+          'Review the matched tickets, confidence levels, and comments below before approving.',
       });
       await loadInbox({ silent: true });
     } catch (err) {
@@ -506,6 +522,13 @@ const App = () => {
           </Stack>
 
           <ButtonGroup label="Inbox actions">
+            <Button
+              appearance="default"
+              isSelected={connectAiOpen}
+              onClick={() => setConnectAiOpen((prev) => !prev)}
+            >
+              Connect AI
+            </Button>
             <LoadingButton
               appearance="subtle"
               isLoading={refreshing}
@@ -523,6 +546,58 @@ const App = () => {
             </LoadingButton>
           </ButtonGroup>
         </Inline>
+
+        {/* ================================================================
+            COMPACT CONNECT AI SETUP PANEL (ZERO PROMPT COPYING)
+           ================================================================ */}
+        {connectAiOpen && (
+          <Box xcss={cardStyles}>
+            <Stack space="space.150">
+              <Inline spread="space-between" alignBlock="center">
+                <Heading as="h2" size="small">
+                  Connect AI Assistants (MCP)
+                </Heading>
+                <Button
+                  appearance="subtle"
+                  spacing="compact"
+                  onClick={() => setConnectAiOpen(false)}
+                >
+                  Close
+                </Button>
+              </Inline>
+
+              <Inline spread="space-between" alignBlock="center" shouldWrap>
+                <Stack space="space.025">
+                  <Text weight="bold">Cursor</Text>
+                  <Text color="color.text.subtle">
+                    Install SyncPulse MCP in one click — no config editing required.
+                  </Text>
+                </Stack>
+                <LinkButton
+                  appearance="primary"
+                  href={CURSOR_MCP_DEEPLINK}
+                  target="_blank"
+                >
+                  Add to Cursor
+                </LinkButton>
+              </Inline>
+
+              <Stack space="space.075">
+                <Text weight="bold">Microsoft Copilot / Claude / Any MCP Client</Text>
+                <Label labelFor="syncpulse-mcp-url">SyncPulse MCP URL</Label>
+                <Textfield
+                  id="syncpulse-mcp-url"
+                  isReadOnly
+                  isMonospaced
+                  value={MCP_SERVER_URL}
+                />
+                <HelperMessage>
+                  Add this MCP URL in Copilot Studio or Claude, sign in with Atlassian, then say &apos;Sync my work to Jira&apos;.
+                </HelperMessage>
+              </Stack>
+            </Stack>
+          </Box>
+        )}
 
         {/* ================================================================
             DAILY REMINDER BANNER (from hourly scheduledTrigger)

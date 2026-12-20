@@ -53,6 +53,84 @@ const EXPLICITLY_INCOMPLETE_REGEX =
 const COMMIT_OR_PR_URL_REGEX =
   /https:\/\/(?:github\.com|gitlab\.com|bitbucket\.org)\/[^\s)>]+/i;
 
+// Pure negative/absence metadata lines that should NEVER become tickets or bullets
+const NOISE_METADATA_REGEX =
+  /^(?:no\s+(?:git\s+)?commit(?:\s+or\s+deploy|\s+yet|\s+made)?|no\s+(?:pr|pull\s+request|deploy|deployment|changes?\s+committed)(?:\s+yet)?|not\s+(?:committed|pushed|deployed)\s+yet|none|n\/a)\.?$/i;
+
+// Supporting operational detail lines (deploys, image tags, verification notes)
+// that belong as bullets inside a work summary rather than standalone Jira tasks or titles
+const SUPPORTING_DETAIL_REGEX =
+  /^(?:verified\b|tested\b|all\s+tests?\s+pass|deployed\b|pushed\b|frontend\s+image\b|backend\s+image\b|docker\s+image\b|image\s*[: ]|build\s+(?:tag|id)\b|cloud\s+run\b|commit\s*[: ]|pr\s*#?\d+)/i;
+
+const ACTION_PRIORITY = {
+  transition_done: 3,
+  keep_in_progress: 2,
+  comment_only: 1,
+  create_ticket: 0,
+};
+
+/**
+ * Returns true if a sentence is pure metadata noise (e.g. "No git commit.").
+ */
+export function isNoiseMetadataChunk(chunk) {
+  const cleaned = String(chunk || '').replace(/^\s*[-*•–—]\s*/, '').trim();
+  if (cleaned.length < 6) return true;
+  return NOISE_METADATA_REGEX.test(cleaned);
+}
+
+/**
+ * Returns true if a sentence is an operational follow-up detail (deploy, image tag,
+ * verification note) rather than a primary feature/task description.
+ */
+export function isSupportingDetailChunk(chunk) {
+  const cleaned = String(chunk || '').replace(/^\s*[-*•–—]\s*/, '').trim();
+  return SUPPORTING_DETAIL_REGEX.test(cleaned);
+}
+
+/**
+ * Extracts clean, deduplicated, non-noise bullet lines from plain or bulleted text.
+ */
+export function extractSummaryBullets(text) {
+  const raw = String(text || '').replace(/\r\n/g, '\n').trim();
+  if (!raw) return [];
+
+  const lines = raw
+    .split(/\n+/)
+    .map((line) => line.replace(/^\s*(?:[-*•–—]|\d+[.)])\s+/, '').trim())
+    .filter((line) => line.length > 0 && !isNoiseMetadataChunk(line));
+
+  const seen = new Set();
+  const deduped = [];
+  for (const line of lines) {
+    const norm = line.toLowerCase().replace(/\s+/g, ' ').replace(/\.$/, '');
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    deduped.push(line);
+  }
+  return deduped;
+}
+
+/**
+ * Formats an array of summary items into concise bullet points (`- ...`), capped at `maxBullets`.
+ */
+export function formatBulletSummary(items, maxBullets = 6) {
+  const seen = new Set();
+  const bullets = [];
+  for (const item of items) {
+    for (const sub of extractSummaryBullets(item)) {
+      const norm = sub.toLowerCase().replace(/\s+/g, ' ').replace(/\.$/, '');
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      bullets.push(sub);
+      if (bullets.length >= maxBullets) break;
+    }
+    if (bullets.length >= maxBullets) break;
+  }
+  if (bullets.length === 0) return '';
+  if (bullets.length === 1) return bullets[0];
+  return bullets.map((b) => `- ${b}`).join('\n');
+}
+
 // Matches explicit Jira issue keys like CE-12, CORE-4, DATA-104
 const JIRA_KEY_REGEX = /\b([A-Z][A-Z0-9_]{1,15}-\d+)\b/g;
 
@@ -188,19 +266,36 @@ export function extractCommitUrl(text) {
 }
 
 /**
- * Builds a concise Jira Task title for untracked work items.
+ * Builds a clean, concise Jira Task title for untracked work items without
+ * splitting on dots inside URLs or container image registries.
  */
-function buildUntrackedTitle(chunk) {
-  const cleaned = chunk
+export function buildUntrackedTitle(chunk) {
+  const cleaned = String(chunk || '')
+    .replace(/^\s*(?:[-*•–—]|\d+[.)])\s+/, '')
     .replace(/^(we|i)\s+(also\s+)?/i, '')
+    // Strip raw URLs and container registry paths from the title (they remain in description bullets)
+    .replace(/\bon\s+https?:\/\/\S+/gi, '')
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\b[a-z0-9-]+-docker\.pkg\.dev\/\S+/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
-  const firstClause = cleaned.split(/[.!?;]/)[0].trim();
-  const title =
-    firstClause.length > 90 ? `${firstClause.slice(0, 87).trim()}...` : firstClause;
+
+  // Split only on real sentence endings (punctuation followed by whitespace) or semicolons
+  const firstSentence = cleaned
+    .split(/(?<=[.!?])\s+|;/)[0]
+    .replace(/[.:,;]+$/, '')
+    .trim();
+
+  let title = firstSentence;
+  if (title.length > 85) {
+    const cut = title.slice(0, 82);
+    const lastSpace = cut.lastIndexOf(' ');
+    title = `${(lastSpace > 45 ? cut.slice(0, lastSpace) : cut).trim()}...`;
+  }
+
   return title
     ? title.charAt(0).toUpperCase() + title.slice(1)
-    : 'Follow up on untracked AI work';
+    : 'Summary of untracked work';
 }
 
 /**
@@ -362,7 +457,38 @@ export function matchChunkToTickets(
 }
 
 /**
- * Parses a full plain-text or bulleted AI work summary into SyncPulse proposals.
+ * Picks the strongest proposed action when merging multiple bullets for the same matched ticket.
+ */
+export function pickStrongerAction(actionA, actionB) {
+  const rankA = ACTION_PRIORITY[actionA] ?? 0;
+  const rankB = ACTION_PRIORITY[actionB] ?? 0;
+  return rankB > rankA ? actionB : actionA;
+}
+
+/**
+ * Picks the best title from a list of untracked work bullets (preferring substantive
+ * feature/fix work over deploy/verification/image metadata lines).
+ */
+export function pickBestUntrackedTitle(items) {
+  const bullets = [];
+  for (const item of items) {
+    bullets.push(...extractSummaryBullets(item));
+  }
+  const substantive = bullets.find((b) => !isSupportingDetailChunk(b));
+  return buildUntrackedTitle(substantive || bullets[0] || '');
+}
+
+/**
+ * Parses a full plain-text or bulleted AI work summary into clean SyncPulse proposals:
+ * 1. Filters out pure metadata noise (e.g. "No git commit.", "No commit or deploy.").
+ * 2. Matches each substantive item against open Jira tickets and merges multiple
+ *    bullets targeting the same ticket into ONE card.
+ * 3. If a ticket matched AND remaining unmatched items are only supporting deploy/
+ *    verification/image notes, folds them into the matched ticket instead of creating
+ *    a separate untracked ticket.
+ * 4. If untracked work remains (no existing ticket fits), consolidates ALL untracked
+ *    items into AT MOST ONE single `create_ticket` suggestion with a concise bulleted
+ *    summary of what was done.
  */
 export function parseChatSummaryToProposals(
   workSummary,
@@ -371,10 +497,98 @@ export function parseChatSummaryToProposals(
   projectKey,
   commitUrl = null
 ) {
-  const chunks = splitSummaryIntoItems(workSummary);
-  return chunks.map((chunk) =>
-    matchChunkToTickets(chunk, openTickets, sourceTool, projectKey, commitUrl)
-  );
+  const rawChunks = splitSummaryIntoItems(workSummary);
+  const chunks = rawChunks.filter((chunk) => !isNoiseMetadataChunk(chunk));
+  if (chunks.length === 0) return [];
+
+  const sessionCommitUrl = commitUrl || extractCommitUrl(workSummary);
+  const matchedByKey = new Map();
+  const unmatchedChunks = [];
+
+  for (const chunk of chunks) {
+    const result = matchChunkToTickets(
+      chunk,
+      openTickets,
+      sourceTool,
+      projectKey,
+      sessionCommitUrl
+    );
+
+    if (result.matchedTicketKey) {
+      const existing = matchedByKey.get(result.matchedTicketKey);
+      if (!existing) {
+        matchedByKey.set(result.matchedTicketKey, {
+          ...result,
+          _chunks: [chunk],
+        });
+      } else {
+        existing._chunks.push(chunk);
+        existing.proposedAction = pickStrongerAction(
+          existing.proposedAction,
+          result.proposedAction
+        );
+        if (result.confidence === 'high') existing.confidence = 'high';
+        if (!existing.commitUrl && result.commitUrl) {
+          existing.commitUrl = result.commitUrl;
+        }
+      }
+    } else {
+      unmatchedChunks.push(chunk);
+    }
+  }
+
+  const proposals = [];
+
+  // If at least one ticket matched and ALL unmatched lines are just supporting deploy/
+  // verification/image details, fold them into the primary matched ticket so we don't
+  // spawn a spurious "Create ticket" card.
+  const matchedList = Array.from(matchedByKey.values());
+  let remainingUnmatched = unmatchedChunks;
+
+  if (
+    matchedList.length > 0 &&
+    unmatchedChunks.length > 0 &&
+    unmatchedChunks.every((c) => isSupportingDetailChunk(c))
+  ) {
+    const primary = matchedList[0];
+    primary._chunks.push(...unmatchedChunks);
+    const combinedText = primary._chunks.join(' ');
+    primary.proposedAction = pickStrongerAction(
+      primary.proposedAction,
+      classifyProposedAction(combinedText, true)
+    );
+    remainingUnmatched = [];
+  }
+
+  for (const item of matchedList) {
+    const combinedComment = formatBulletSummary(item._chunks);
+    const { _chunks, ...cleanItem } = item;
+    proposals.push({
+      ...cleanItem,
+      proposedComment: combinedComment.slice(0, 1000),
+      evidenceQuote: _chunks.join(' ').slice(0, 240),
+    });
+  }
+
+  // Consolidate ALL untracked items into AT MOST ONE single suggestion card with bullets
+  if (remainingUnmatched.length > 0) {
+    const bulletSummary = formatBulletSummary(remainingUnmatched, 6);
+    const title = pickBestUntrackedTitle(remainingUnmatched);
+    proposals.push({
+      projectKey,
+      sourceTool,
+      matchedTicketKey: null,
+      candidateTickets: [],
+      proposedAction: 'create_ticket',
+      proposedTitle: title,
+      proposedComment: bulletSummary.slice(0, 1000),
+      confidence: 'high',
+      evidenceQuote: remainingUnmatched.join(' ').slice(0, 240),
+      commitUrl: sessionCommitUrl,
+    });
+  }
+
+  return proposals;
 }
 
 /**

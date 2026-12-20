@@ -163,6 +163,7 @@ const App = () => {
   const [actionOverrides, setActionOverrides] = useState({});
   const [busyCardIds, setBusyCardIds] = useState({});
   const [approvingAll, setApprovingAll] = useState(false);
+  const [dismissingAll, setDismissingAll] = useState(false);
 
   // Quiet ticket quick-note state
   const [quietBusyKeys, setQuietBusyKeys] = useState({});
@@ -361,6 +362,33 @@ const App = () => {
       });
     } finally {
       setApprovingAll(false);
+    }
+  };
+
+  // Dismiss all pending proposals without touching Jira
+  const handleDismissAll = async () => {
+    if (!inbox?.pending?.length) return;
+    setDismissingAll(true);
+    setFeedback(null);
+    try {
+      const res = await invoke('dismissAll', {
+        projectKey,
+        date: inbox.date,
+      });
+      setFeedback({
+        appearance: 'information',
+        title: `Dismissed ${res?.dismissedCount || 0} proposal(s)`,
+        message: 'Pending inbox cleared. No changes were made in Jira.',
+      });
+      await loadInbox({ silent: true });
+    } catch (err) {
+      setFeedback({
+        appearance: 'error',
+        title: 'Dismiss all failed',
+        message: err?.message || 'Unexpected error.',
+      });
+    } finally {
+      setDismissingAll(false);
     }
   };
 
@@ -655,13 +683,25 @@ const App = () => {
             PENDING REVIEW INBOX
            ================================================================ */}
         <Stack space="space.150">
-          <Inline spread="space-between" alignBlock="center">
+          <Inline spread="space-between" alignBlock="center" shouldWrap>
             <Heading as="h2" size="medium">
               Pending Review Inbox
             </Heading>
-            <Text color="color.text.subtle">
-              {`Approved today: ${inbox?.counts?.approvedToday || 0} • Dismissed: ${inbox?.counts?.dismissedToday || 0}`}
-            </Text>
+            <Inline space="space.150" alignBlock="center">
+              <Text color="color.text.subtle">
+                {`Approved today: ${inbox?.counts?.approvedToday || 0} • Dismissed: ${inbox?.counts?.dismissedToday || 0}`}
+              </Text>
+              {pendingItems.length > 1 && (
+                <LoadingButton
+                  appearance="subtle"
+                  spacing="compact"
+                  isLoading={dismissingAll}
+                  onClick={handleDismissAll}
+                >
+                  Dismiss all
+                </LoadingButton>
+              )}
+            </Inline>
           </Inline>
 
           {pendingItems.length === 0 ? (

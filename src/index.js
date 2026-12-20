@@ -27,6 +27,7 @@ import {
 import {
   ALLOWED_ACTIONS,
   clearDemoUpdatesForDate,
+  deleteProposalRecord,
   findUpdateById,
   getCurrentHour,
   getDateKey,
@@ -42,7 +43,11 @@ import {
 import {
   buildDataEngineerDemoProposals,
   extractCommitUrl,
+  extractSummaryBullets,
+  formatBulletSummary,
   parseChatSummaryToProposals,
+  pickBestUntrackedTitle,
+  pickStrongerAction,
 } from './lib/matcher';
 
 const SOURCE_LABELS = {
@@ -115,13 +120,126 @@ async function syncWorkSession(
   }
 
   const created = [];
+  const existingByProject = new Map();
+
   for (const proposal of proposals) {
     const resolvedProject = proposal.projectKey || fallbackProjectKey;
+    if (!existingByProject.has(resolvedProject)) {
+      const updatesToday = await listUpdatesForDate(dateKey, resolvedProject);
+      existingByProject.set(
+        resolvedProject,
+        updatesToday.filter((u) => u.status === 'pending' && !u.isDemo)
+      );
+    }
+    const existingPending = existingByProject.get(resolvedProject);
+
+    // Consolidate untracked work: keep AT MOST ONE pending `create_ticket` suggestion per
+    // project/day with clean bullet points summarizing everything done outside existing tickets.
+    if (proposal.proposedAction === 'create_ticket' || !proposal.matchedTicketKey) {
+      const existingUntracked = existingPending.filter(
+        (u) => u.proposedAction === 'create_ticket' || !u.matchedTicketKey
+      );
+
+      if (existingUntracked.length > 0) {
+        const primary = existingUntracked[0];
+        const duplicates = existingUntracked.slice(1);
+
+        const combinedSources = [
+          ...existingUntracked.map((u) => u.proposedComment || u.evidenceQuote || ''),
+          proposal.proposedComment || '',
+        ];
+        const mergedBullets = extractSummaryBullets(combinedSources.join('\n'));
+        const mergedComment =
+          formatBulletSummary(mergedBullets, 6) || proposal.proposedComment;
+        const mergedTitle = pickBestUntrackedTitle(mergedBullets);
+        const mergedCommitUrl =
+          proposal.commitUrl ||
+          existingUntracked.find((u) => u.commitUrl)?.commitUrl ||
+          null;
+
+        const updated = await updateProposalRecord({
+          ...primary,
+          projectKey: resolvedProject,
+          sourceTool: proposal.sourceTool || primary.sourceTool,
+          proposedTitle: mergedTitle,
+          proposedComment: mergedComment.slice(0, 1000),
+          evidenceQuote: mergedBullets.join(' ').slice(0, 240) || proposal.evidenceQuote,
+          commitUrl: mergedCommitUrl,
+        });
+
+        for (const dup of duplicates) {
+          await deleteProposalRecord(dup);
+        }
+
+        // Keep in-memory cache accurate if multiple proposals hit the same project
+        const remaining = existingPending.filter(
+          (u) => u.proposedAction !== 'create_ticket' && Boolean(u.matchedTicketKey)
+        );
+        remaining.push(updated);
+        existingByProject.set(resolvedProject, remaining);
+
+        created.push(updated);
+        continue;
+      }
+    } else {
+      // Consolidate duplicate pending cards for the SAME matched Jira ticket on the same day
+      const existingSameTicket = existingPending.filter(
+        (u) => u.matchedTicketKey && u.matchedTicketKey === proposal.matchedTicketKey
+      );
+
+      if (existingSameTicket.length > 0) {
+        const primary = existingSameTicket[0];
+        const duplicates = existingSameTicket.slice(1);
+        const combinedBullets = extractSummaryBullets(
+          [
+            ...existingSameTicket.map((u) => u.proposedComment || ''),
+            proposal.proposedComment || '',
+          ].join('\n')
+        );
+        const mergedComment =
+          formatBulletSummary(combinedBullets, 6) || proposal.proposedComment;
+        const mergedAction = pickStrongerAction(
+          primary.proposedAction,
+          proposal.proposedAction
+        );
+        const mergedCommitUrl =
+          proposal.commitUrl ||
+          existingSameTicket.find((u) => u.commitUrl)?.commitUrl ||
+          null;
+
+        const updated = await updateProposalRecord({
+          ...primary,
+          projectKey: resolvedProject,
+          sourceTool: proposal.sourceTool || primary.sourceTool,
+          proposedAction: mergedAction,
+          proposedComment: mergedComment.slice(0, 1000),
+          evidenceQuote: combinedBullets.join(' ').slice(0, 240) || proposal.evidenceQuote,
+          commitUrl: mergedCommitUrl,
+          confidence:
+            proposal.confidence === 'high' ? 'high' : primary.confidence,
+        });
+
+        for (const dup of duplicates) {
+          await deleteProposalRecord(dup);
+        }
+
+        const remaining = existingPending.filter(
+          (u) => u.matchedTicketKey !== proposal.matchedTicketKey
+        );
+        remaining.push(updated);
+        existingByProject.set(resolvedProject, remaining);
+
+        created.push(updated);
+        continue;
+      }
+    }
+
     const saved = await saveProposedUpdateRecord({
       ...proposal,
       projectKey: resolvedProject,
       date: dateKey,
     });
+    existingPending.push(saved);
     created.push(saved);
   }
 
@@ -772,6 +890,26 @@ resolver.define('dismissUpdate', async (req) => {
   }
 
   return { ok: true, update: updated };
+});
+
+/**
+ * Dismisses all pending proposals for today's project inbox without touching Jira.
+ */
+resolver.define('dismissAll', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  const dateKey = getDateKey(req?.payload?.date);
+  const updates = await listUpdatesForDate(dateKey, projectKey);
+  const pending = updates.filter((item) => item.status === 'pending');
+
+  for (const item of pending) {
+    await updateProposalRecord({
+      ...item,
+      status: 'dismissed',
+    });
+  }
+
+  await setReminderBannerRecord(projectKey, dateKey, null);
+  return { ok: true, dismissedCount: pending.length };
 });
 
 /**

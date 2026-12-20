@@ -363,6 +363,17 @@ export async function updateProposalRecord(record) {
 }
 
 /**
+ * Deletes a single proposal record from KVS (used when consolidating duplicate/fragmented
+ * pending cards into a single clean suggestion).
+ */
+export async function deleteProposalRecord(record) {
+  const key = record?.storageKey || (record?.date && record?.id ? buildPendingStorageKey(record.date, record.id) : null);
+  if (!key) return false;
+  await kvs.delete(key);
+  return true;
+}
+
+/**
  * Deletes previously seeded demo records for today & projectKey so judges can
  * re-run "Load Data Engineer Demo" cleanly without cluttering the inbox.
  */

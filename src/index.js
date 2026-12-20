@@ -96,9 +96,12 @@ async function syncWorkSession(
   // Determine a safe fallback projectKey for untracked work items when projectKey was omitted/guessed
   const matchedProjectFromBatch =
     proposals.find((p) => p.projectKey)?.projectKey || null;
+  const myRecentTicketProject =
+    ticketsResult.tickets.find((t) => t.isAssignedToCurrentUser)?.projectKey || null;
   const fallbackProjectKey =
     ticketsResult.projectKey ||
     matchedProjectFromBatch ||
+    myRecentTicketProject ||
     ticketsResult.tickets[0]?.projectKey ||
     ticketsResult.availableProjects?.[0]?.key ||
     null;
@@ -459,6 +462,9 @@ export async function getActiveTicketsAction(payload) {
         ? { requestedProjectKey: result.requestedProjectKey }
         : {}),
       scope: result.scope,
+      ...(typeof result.myTicketCount === 'number'
+        ? { myTicketCount: result.myTicketCount }
+        : {}),
       ...(result.note ? { note: result.note } : {}),
       ...(result.availableProjects
         ? { availableProjects: result.availableProjects }
@@ -472,6 +478,7 @@ export async function getActiveTicketsAction(payload) {
         status: t.status,
         labels: t.labels,
         assignee: t.assignee,
+        assignedToCurrentUser: Boolean(t.isAssignedToCurrentUser),
       })),
     };
   } catch (err) {

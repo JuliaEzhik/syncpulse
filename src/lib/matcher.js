@@ -287,6 +287,11 @@ export function matchChunkToTickets(
       };
     })
     .filter((entry) => entry.score >= 4.5)
+    // Gentle tie-breaker for tickets assigned to the current developer ONLY after real semantic overlap
+    .map((entry) => ({
+      ...entry,
+      score: entry.ticket.isAssignedToCurrentUser ? entry.score + 1.5 : entry.score,
+    }))
     .sort((a, b) => b.score - a.score);
 
   if (scored.length === 0) {

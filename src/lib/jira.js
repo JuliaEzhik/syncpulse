@@ -227,7 +227,7 @@ export async function fetchAccessibleProjects({ allowAppFallback = false } = {})
 /**
  * Formats raw Jira issue JSON into the lightweight shape expected by MCP tools and UI.
  */
-function mapJiraIssue(issue) {
+function mapJiraIssue(issue, { isAssignedToCurrentUser = false } = {}) {
   const fields = issue?.fields || {};
   const inferredProjectKey =
     fields.project?.key ||
@@ -246,8 +246,64 @@ function mapJiraIssue(issue) {
     labels: Array.isArray(fields.labels) ? fields.labels : [],
     assignee: fields.assignee?.displayName || 'Unassigned',
     assigneeAccountId: fields.assignee?.accountId || null,
+    isAssignedToCurrentUser: Boolean(isAssignedToCurrentUser),
     issueType: fields.issuetype?.name || 'Task',
   };
+}
+
+/**
+ * Merges current-user assigned issues ahead of broader site-wide open issues,
+ * deduplicating by issue key and capping at `maxResults`.
+ */
+export function mergePrioritizedTickets(myRawIssues = [], siteRawIssues = [], maxResults = 50) {
+  const seen = new Set();
+  const merged = [];
+
+  for (const issue of myRawIssues) {
+    const key = String(issue?.key || '').toUpperCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(mapJiraIssue(issue, { isAssignedToCurrentUser: true }));
+    if (merged.length >= maxResults) return merged;
+  }
+
+  for (const issue of siteRawIssues) {
+    const key = String(issue?.key || '').toUpperCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(mapJiraIssue(issue, { isAssignedToCurrentUser: false }));
+    if (merged.length >= maxResults) break;
+  }
+
+  return merged;
+}
+
+/**
+ * Fetches open issues across all accessible Jira projects, prioritizing tickets
+ * assigned to `currentUser()` first so busy multi-team Jira sites never crowd out
+ * the developer's own work.
+ */
+async function fetchCrossProjectOpenIssues({ allowAppFallback = false, maxResults = 50 } = {}) {
+  // Query `assignee = currentUser()` strictly with `asUser()` so it always reflects the developer
+  const myIssuesPromise = runJqlSearch(
+    'assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC',
+    { maxResults, allowAppFallback: false }
+  ).catch(() => []);
+
+  const siteIssuesPromise = runJqlSearch(
+    'statusCategory != Done ORDER BY updated DESC',
+    { maxResults, allowAppFallback }
+  );
+
+  const [myRawIssues, siteRawIssues] = await Promise.all([
+    myIssuesPromise,
+    siteIssuesPromise,
+  ]);
+
+  const tickets = mergePrioritizedTickets(myRawIssues, siteRawIssues, maxResults);
+  const myTicketCount = tickets.filter((t) => t.isAssignedToCurrentUser).length;
+
+  return { tickets, myTicketCount };
 }
 
 /**
@@ -256,13 +312,14 @@ function mapJiraIssue(issue) {
  * `fallbackToAllProjects: true` for external AI/MCP clients).
  *
  * Strategy:
- * 1. If `projectKey` is omitted, query `statusCategory != Done ORDER BY updated DESC`
- *    across all accessible projects and return `availableProjects` too.
+ * 1. If `projectKey` is omitted, query `assignee = currentUser() AND statusCategory != Done`
+ *    first, then fill remaining slots with recently updated open issues across all
+ *    accessible projects, and return `availableProjects` too.
  * 2. If `projectKey` is provided, query open sprint tickets first, then all
  *    non-Done issues in that project.
  * 3. When `fallbackToAllProjects` is true and a provided `projectKey` does not
  *    exist on the site (e.g., an AI guessed "SG" instead of "DP"), automatically
- *    fall back to searching across all accessible projects and return a note +
+ *    fall back to prioritized cross-project search and return a note +
  *    `availableProjects` so the AI never hits a dead end.
  */
 export async function fetchActiveTickets(
@@ -271,20 +328,18 @@ export async function fetchActiveTickets(
 ) {
   const safeKey = normalizeOptionalProjectKey(projectKey);
 
-  // Case 1: No projectKey provided -> cross-project discovery
+  // Case 1: No projectKey provided -> cross-project discovery (currentUser prioritized)
   if (!safeKey) {
-    const [rawIssues, availableProjects] = await Promise.all([
-      runJqlSearch('statusCategory != Done ORDER BY updated DESC', {
-        maxResults: 50,
-        allowAppFallback,
-      }),
+    const [{ tickets, myTicketCount }, availableProjects] = await Promise.all([
+      fetchCrossProjectOpenIssues({ allowAppFallback, maxResults: 50 }),
       fetchAccessibleProjects({ allowAppFallback }),
     ]);
 
     return {
       projectKey: null,
-      scope: 'all_projects',
-      tickets: rawIssues.map(mapJiraIssue),
+      scope: myTicketCount > 0 ? 'my_tickets_then_all_projects' : 'all_projects',
+      myTicketCount,
+      tickets,
       availableProjects,
     };
   }
@@ -324,9 +379,9 @@ export async function fetchActiveTickets(
     const projectExists = availableProjects.some((p) => p.key === safeKey);
 
     if (!projectExists) {
-      const allIssues = await runJqlSearch('statusCategory != Done ORDER BY updated DESC', {
-        maxResults: 50,
+      const { tickets, myTicketCount } = await fetchCrossProjectOpenIssues({
         allowAppFallback,
+        maxResults: 50,
       });
       const projectListPreview = availableProjects
         .slice(0, 10)
@@ -336,10 +391,14 @@ export async function fetchActiveTickets(
       return {
         projectKey: null,
         requestedProjectKey: safeKey,
-        scope: 'all_projects_fallback',
-        tickets: allIssues.map(mapJiraIssue),
+        scope:
+          myTicketCount > 0
+            ? 'my_tickets_then_all_projects_fallback'
+            : 'all_projects_fallback',
+        myTicketCount,
+        tickets,
         availableProjects,
-        note: `Project "${safeKey}" was not found on this Jira site. Showing open tickets across all accessible projects instead.${projectListPreview ? ` Available projects include: ${projectListPreview}.` : ''}`,
+        note: `Project "${safeKey}" was not found on this Jira site. Showing your assigned open tickets first, followed by open tickets across all accessible projects.${projectListPreview ? ` Available projects include: ${projectListPreview}.` : ''}`,
       };
     }
 
@@ -354,7 +413,7 @@ export async function fetchActiveTickets(
   return {
     projectKey: safeKey,
     scope,
-    tickets: rawIssues.map(mapJiraIssue),
+    tickets: rawIssues.map((issue) => mapJiraIssue(issue)),
   };
 }
 

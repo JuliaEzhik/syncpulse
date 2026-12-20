@@ -1085,12 +1085,12 @@ const App = () => {
           <Stack space="space.050">
             <Inline space="space.100" alignBlock="center">
               <Heading as="h1" size="large">
-                Daily Sync
+                SyncPulse
               </Heading>
               <Lozenge appearance="information">{projectKey}</Lozenge>
             </Inline>
             <Text color="color.text.subtle">
-              AI-to-Jira reconciliation for {inbox?.date || 'today'} — Jira stays untouched until you approve.
+              Review and approve AI-proposed Jira updates before any changes are applied.
             </Text>
           </Stack>
 

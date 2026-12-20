@@ -30,7 +30,9 @@ import {
   deleteProposalRecord,
   findUpdateById,
   getCurrentHour,
+  getCurrentWeekday,
   getDateKey,
+  normalizeReminderDays,
   getReminderBannerRecord,
   getReminderSettingsRecord,
   listReminderProjects,
@@ -738,6 +740,13 @@ export async function reminderTrigger() {
       });
 
       if (currentHour !== targetHour) continue;
+
+      const allowedDays = normalizeReminderDays(settings.days);
+      const currentWeekday = getCurrentWeekday({
+        timezone: settings.timezone,
+        timezoneOffsetMinutes: settings.timezoneOffsetMinutes,
+      });
+      if (!allowedDays.includes(currentWeekday)) continue;
 
       const dateKey = getDateKey(null, {
         timezone: settings.timezone,

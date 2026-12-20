@@ -20,6 +20,16 @@ export const ALLOWED_CONFIDENCE = ['high', 'medium', 'low'];
 
 const REMINDER_PROJECTS_INDEX_KEY = 'settings:reminder-projects';
 const TIME_HHMM_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
+export const ALL_REMINDER_DAYS = [0, 1, 2, 3, 4, 5, 6];
+const WEEKDAY_SHORT_TO_INDEX = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
 
 /**
  * Returns today's date in `YYYY-MM-DD` format, respecting an optional IANA
@@ -86,6 +96,52 @@ export function getCurrentHour({ timezone = null, timezoneOffsetMinutes = null }
   }
 
   return now.getUTCHours();
+}
+
+/**
+ * Returns the current weekday (0 = Sunday .. 6 = Saturday) in a timezone or UTC offset.
+ */
+export function getCurrentWeekday({ timezone = null, timezoneOffsetMinutes = null } = {}) {
+  const now = new Date();
+  if (timezone) {
+    try {
+      const weekday = new Intl.DateTimeFormat('en-US', {
+        timeZone: timezone,
+        weekday: 'short',
+      }).format(now);
+      if (Object.prototype.hasOwnProperty.call(WEEKDAY_SHORT_TO_INDEX, weekday)) {
+        return WEEKDAY_SHORT_TO_INDEX[weekday];
+      }
+    } catch (_err) {
+      // Fall through to offset/UTC.
+    }
+  }
+
+  if (typeof timezoneOffsetMinutes === 'number' && Number.isFinite(timezoneOffsetMinutes)) {
+    const localMs = now.getTime() - timezoneOffsetMinutes * 60 * 1000;
+    return new Date(localMs).getUTCDay();
+  }
+
+  return now.getUTCDay();
+}
+
+/**
+ * Normalizes reminder days to unique integers 0..6. Missing/invalid values
+ * default to every day so existing saved settings keep firing on weekends.
+ */
+export function normalizeReminderDays(rawDays) {
+  if (!Array.isArray(rawDays) || rawDays.length === 0) {
+    return [...ALL_REMINDER_DAYS];
+  }
+
+  const unique = [];
+  for (const value of rawDays) {
+    const day = Number.parseInt(value, 10);
+    if (!Number.isInteger(day) || day < 0 || day > 6) continue;
+    if (!unique.includes(day)) unique.push(day);
+  }
+
+  return unique.length > 0 ? unique.sort((a, b) => a - b) : [...ALL_REMINDER_DAYS];
 }
 
 /**
@@ -393,17 +449,23 @@ export async function clearDemoUpdatesForDate(date, projectKey) {
 export async function getReminderSettingsRecord(projectKey) {
   const key = `settings:reminder:${String(projectKey).trim().toUpperCase()}`;
   const stored = await kvs.get(key);
-  return (
-    stored || {
+  if (!stored) {
+    return {
       projectKey: String(projectKey).trim().toUpperCase(),
       enabled: false,
       reviewTime: '17:30',
       timezone: 'UTC',
       timezoneOffsetMinutes: 0,
       webhookUrl: '',
+      days: [...ALL_REMINDER_DAYS],
       updatedAt: null,
-    }
-  );
+    };
+  }
+
+  return {
+    ...stored,
+    days: normalizeReminderDays(stored.days),
+  };
 }
 
 /**
@@ -422,6 +484,11 @@ export async function saveReminderSettingsRecord(projectKey, input) {
     throw new Error('Webhook URL must start with https:// (for example, Slack or Teams webhook).');
   }
 
+  const days = normalizeReminderDays(input?.days);
+  if (Boolean(input?.enabled) && Array.isArray(input?.days) && input.days.length === 0) {
+    throw new Error('Select at least one reminder day.');
+  }
+
   const record = {
     projectKey: safeProject,
     enabled: Boolean(input?.enabled),
@@ -433,6 +500,7 @@ export async function saveReminderSettingsRecord(projectKey, input) {
         ? input.timezoneOffsetMinutes
         : 0,
     webhookUrl,
+    days,
     updatedAt: new Date().toISOString(),
   };
 

@@ -1,0 +1,777 @@
+/**
+ * SyncPulse — Unified AI-to-Jira Daily Reconciliation Inbox.
+ *
+ * This entrypoint wires together:
+ * 1. The 4 core Forge MCP & Rovo Agent actions:
+ *    - `getActiveTicketsAction`    (`get-active-tickets`)
+ *    - `saveProposedUpdateAction`  (`save-proposed-update`)
+ *    - `listPendingUpdatesAction`  (`list-pending-updates`)
+ *    - `applyUpdateAction`         (`apply-update`)
+ * 2. The hourly `scheduledTrigger` (`reminderTrigger`) that sets the daily
+ *    review reminder banner in KVS and optionally posts to a Slack/Teams webhook.
+ * 3. The Jira Project Page UI Kit Resolver (`handler`) supporting approval,
+ *    dismissal, approve-all, quiet ticket quick updates, reminder settings,
+ *    Data Engineer demo seeding, and live AI chat summary matching.
+ */
+import Resolver from '@forge/resolver';
+import { fetch as forgeFetch } from '@forge/api';
+import {
+  addIssueComment,
+  createProjectTask,
+  fetchActiveTickets,
+  sanitizeIssueKey,
+  sanitizeProjectKey,
+  transitionIssueStatus,
+} from './lib/jira';
+import {
+  ALLOWED_ACTIONS,
+  clearDemoUpdatesForDate,
+  findUpdateById,
+  getCurrentHour,
+  getDateKey,
+  getReminderBannerRecord,
+  getReminderSettingsRecord,
+  listReminderProjects,
+  listUpdatesForDate,
+  saveProposedUpdateRecord,
+  saveReminderSettingsRecord,
+  setReminderBannerRecord,
+  updateProposalRecord,
+} from './lib/storage';
+import {
+  buildDataEngineerDemoProposals,
+  parseChatSummaryToProposals,
+} from './lib/matcher';
+
+const SOURCE_LABELS = {
+  copilot: 'Microsoft Copilot',
+  cursor: 'Cursor',
+  claude: 'Claude',
+  manual: 'Manual Sync',
+};
+
+/**
+ * Core service: returns today's pending updates enriched with live Jira issue
+ * summaries PLUS `quietTickets` (active open Jira issues with zero logged activity today).
+ */
+async function buildPendingAndQuietState(
+  projectKey,
+  dateInput = null,
+  { allowAppFallback = false, timezone = null, timezoneOffsetMinutes = null } = {}
+) {
+  const safeProject = sanitizeProjectKey(projectKey);
+  const dateKey = getDateKey(dateInput, { timezone, timezoneOffsetMinutes });
+
+  const [ticketsResult, allUpdatesToday] = await Promise.all([
+    fetchActiveTickets(safeProject, { allowAppFallback }),
+    listUpdatesForDate(dateKey, safeProject),
+  ]);
+
+  const activeTickets = ticketsResult.tickets;
+  const ticketMap = new Map(activeTickets.map((t) => [t.key, t]));
+
+  const pending = allUpdatesToday
+    .filter((item) => item.status === 'pending')
+    .map((item) => {
+      const matched = item.matchedTicketKey
+        ? ticketMap.get(item.matchedTicketKey) || null
+        : null;
+
+      const candidateDetails = (item.candidateTickets || []).map((key) => {
+        const info = ticketMap.get(key);
+        return {
+          key,
+          summary: info?.summary || null,
+          status: info?.status || null,
+        };
+      });
+
+      return {
+        ...item,
+        matchedTicketSummary: matched?.summary || item.matchedTicketSummary || null,
+        matchedTicketStatus: matched?.status || null,
+        candidateDetails,
+      };
+    });
+
+  // Any ticket touched today (pending OR already approved) is NOT quiet
+  const activeTouchedKeys = new Set();
+  for (const item of allUpdatesToday) {
+    if (item.status === 'dismissed') continue;
+    if (item.matchedTicketKey) {
+      activeTouchedKeys.add(item.matchedTicketKey.toUpperCase());
+    }
+    if (item.appliedResult?.issueKey) {
+      activeTouchedKeys.add(String(item.appliedResult.issueKey).toUpperCase());
+    }
+  }
+
+  const quietTickets = activeTickets.filter(
+    (ticket) => !activeTouchedKeys.has(ticket.key.toUpperCase())
+  );
+
+  const approvedToday = allUpdatesToday.filter((u) => u.status === 'approved').length;
+  const dismissedToday = allUpdatesToday.filter((u) => u.status === 'dismissed').length;
+
+  return {
+    projectKey: safeProject,
+    date: dateKey,
+    ticketScope: ticketsResult.scope,
+    pending,
+    quietTickets,
+    activeTickets,
+    counts: {
+      pending: pending.length,
+      approvedToday,
+      dismissedToday,
+      quiet: quietTickets.length,
+      activeTotal: activeTickets.length,
+    },
+  };
+}
+
+/**
+ * Core service: applies ONE approved proposal to Jira via REST API and marks the
+ * KVS record as `approved`. Never mutates Jira unless explicitly invoked.
+ */
+async function applyApprovedUpdate(
+  updateId,
+  edits = {},
+  { allowAppFallback = false, dateHint = null } = {}
+) {
+  const record = await findUpdateById(updateId, dateHint);
+  if (!record) {
+    throw new Error(`Pending update "${updateId}" was not found in SyncPulse inbox.`);
+  }
+  if (record.status === 'approved') {
+    return {
+      ok: true,
+      alreadyApproved: true,
+      update: record,
+      appliedResult: record.appliedResult,
+    };
+  }
+  if (record.status === 'dismissed') {
+    throw new Error(`Update "${record.id}" was already dismissed and cannot be applied.`);
+  }
+
+  // Merge any developer edits from the review card (comment text, switched candidate ticket, title, action)
+  const effectiveProjectKey = sanitizeProjectKey(edits?.projectKey || record.projectKey);
+  let effectiveAction = String(edits?.proposedAction || record.proposedAction)
+    .trim()
+    .toLowerCase();
+  if (!ALLOWED_ACTIONS.includes(effectiveAction)) {
+    effectiveAction = record.proposedAction;
+  }
+
+  let effectiveTicketKey =
+    edits?.matchedTicketKey !== undefined ? edits.matchedTicketKey : record.matchedTicketKey;
+  if (
+    effectiveTicketKey === null ||
+    effectiveTicketKey === '' ||
+    /^(null|none|untracked)$/i.test(String(effectiveTicketKey).trim())
+  ) {
+    effectiveTicketKey = null;
+  } else {
+    effectiveTicketKey = sanitizeIssueKey(effectiveTicketKey);
+  }
+
+  if (!effectiveTicketKey) {
+    effectiveAction = 'create_ticket';
+  }
+
+  const effectiveComment = String(
+    edits?.proposedComment !== undefined ? edits.proposedComment : record.proposedComment
+  ).trim();
+  if (!effectiveComment) {
+    throw new Error('Comment text cannot be empty when approving an update.');
+  }
+
+  const effectiveTitle = String(
+    edits?.proposedTitle !== undefined ? edits.proposedTitle : record.proposedTitle || ''
+  ).trim();
+
+  const sourceLabel = SOURCE_LABELS[record.sourceTool] || record.sourceTool;
+  const footerNote = `Synced via SyncPulse (${sourceLabel}) — human-approved daily reconciliation.`;
+
+  let appliedResult = null;
+
+  if (effectiveAction === 'create_ticket') {
+    const title = effectiveTitle || effectiveComment.split(/[.!?\n]/)[0].slice(0, 100);
+    const created = await createProjectTask(
+      effectiveProjectKey,
+      {
+        title,
+        description: `${effectiveComment}\n\nEvidence: ${record.evidenceQuote || effectiveComment}`,
+        footerNote,
+        labels: ['syncpulse', `source-${record.sourceTool}`],
+      },
+      { allowAppFallback }
+    );
+    appliedResult = {
+      action: 'create_ticket',
+      issueKey: created.issueKey,
+      issueId: created.issueId,
+      summary: `Created new Jira Task ${created.issueKey}`,
+    };
+  } else {
+    let transitionOutcome = null;
+    if (effectiveAction === 'transition_done') {
+      transitionOutcome = await transitionIssueStatus(effectiveTicketKey, 'done', {
+        allowAppFallback,
+      });
+    } else if (effectiveAction === 'keep_in_progress') {
+      transitionOutcome = await transitionIssueStatus(effectiveTicketKey, 'in_progress', {
+        allowAppFallback,
+      });
+    }
+
+    const commentOutcome = await addIssueComment(
+      effectiveTicketKey,
+      effectiveComment,
+      footerNote,
+      { allowAppFallback }
+    );
+
+    const statusFragment = transitionOutcome?.transitioned
+      ? ` & transitioned to ${transitionOutcome.targetStatus}`
+      : '';
+
+    appliedResult = {
+      action: effectiveAction,
+      issueKey: effectiveTicketKey,
+      commentId: commentOutcome.commentId,
+      transition: transitionOutcome,
+      summary: `Commented on ${effectiveTicketKey}${statusFragment}`,
+    };
+  }
+
+  const updatedRecord = await updateProposalRecord({
+    ...record,
+    projectKey: effectiveProjectKey,
+    matchedTicketKey:
+      effectiveAction === 'create_ticket' ? appliedResult.issueKey : effectiveTicketKey,
+    proposedAction: effectiveAction,
+    proposedTitle: effectiveAction === 'create_ticket' ? effectiveTitle || record.proposedTitle : null,
+    proposedComment: effectiveComment,
+    status: 'approved',
+    appliedAt: new Date().toISOString(),
+    appliedResult,
+  });
+
+  // Clear reminder due banner automatically if inbox is now empty
+  const remaining = (await listUpdatesForDate(record.date, effectiveProjectKey)).filter(
+    (item) => item.status === 'pending'
+  );
+  if (remaining.length === 0) {
+    await setReminderBannerRecord(effectiveProjectKey, record.date, null);
+  }
+
+  return {
+    ok: true,
+    update: updatedRecord,
+    appliedResult,
+  };
+}
+
+// ============================================================================
+// 1. FORGE MCP & ROVO AGENT ACTIONS (exposed via `rovo:mcp` and `rovo:agent`)
+// ============================================================================
+
+/**
+ * MCP / Rovo Action: `get-active-tickets`
+ * Fetches open sprint/backlog issues for a Jira project via `/rest/api/3/search/jql`.
+ */
+export async function getActiveTicketsAction(payload) {
+  try {
+    const projectKey = payload?.projectKey;
+    const result = await fetchActiveTickets(projectKey, { allowAppFallback: true });
+    return {
+      projectKey: result.projectKey,
+      scope: result.scope,
+      ticketCount: result.tickets.length,
+      tickets: result.tickets.map((t) => ({
+        key: t.key,
+        summary: t.summary,
+        description: t.description,
+        status: t.status,
+        labels: t.labels,
+        assignee: t.assignee,
+      })),
+    };
+  } catch (err) {
+    return { error: err?.message || 'Failed to fetch active Jira tickets.' };
+  }
+}
+
+/**
+ * MCP / Rovo Action: `save-proposed-update`
+ * Validates and stores a proposed update in Forge KVS (`pending:<YYYY-MM-DD>:<id>`).
+ * Never mutates Jira directly — the update waits for human approval in Daily Sync.
+ */
+export async function saveProposedUpdateAction(payload) {
+  try {
+    const saved = await saveProposedUpdateRecord({
+      projectKey: payload?.projectKey,
+      sourceTool: payload?.sourceTool,
+      matchedTicketKey: payload?.matchedTicketKey,
+      candidateTickets: payload?.candidateTickets,
+      proposedAction: payload?.proposedAction,
+      proposedTitle: payload?.proposedTitle,
+      proposedComment: payload?.proposedComment,
+      confidence: payload?.confidence,
+      evidenceQuote: payload?.evidenceQuote,
+      date: payload?.date,
+    });
+
+    return {
+      ok: true,
+      message:
+        'Proposed update queued in SyncPulse Daily Sync inbox. Jira was NOT modified; waiting for developer approval.',
+      updateId: saved.id,
+      storageKey: saved.storageKey,
+      proposal: saved,
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Failed to save proposed update.' };
+  }
+}
+
+/**
+ * MCP / Rovo Action: `list-pending-updates`
+ * Returns today's pending proposals PLUS `quietTickets` (active issues with zero activity today).
+ */
+export async function listPendingUpdatesAction(payload) {
+  try {
+    const state = await buildPendingAndQuietState(payload?.projectKey, payload?.date, {
+      allowAppFallback: true,
+    });
+    return {
+      projectKey: state.projectKey,
+      date: state.date,
+      counts: state.counts,
+      pendingUpdates: state.pending,
+      quietTickets: state.quietTickets.map((t) => ({
+        key: t.key,
+        summary: t.summary,
+        status: t.status,
+        assignee: t.assignee,
+      })),
+    };
+  } catch (err) {
+    return { error: err?.message || 'Failed to list pending updates.' };
+  }
+}
+
+/**
+ * MCP / Rovo Action: `apply-update`
+ * Applies an explicitly approved proposal to Jira via REST API and marks KVS record approved.
+ */
+export async function applyUpdateAction(payload) {
+  try {
+    const result = await applyApprovedUpdate(
+      payload?.updateId,
+      {
+        projectKey: payload?.projectKey,
+        matchedTicketKey: payload?.matchedTicketKey,
+        proposedAction: payload?.proposedAction,
+        proposedTitle: payload?.proposedTitle,
+        proposedComment: payload?.proposedComment,
+      },
+      { allowAppFallback: true }
+    );
+    return result;
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Failed to apply update to Jira.' };
+  }
+}
+
+// ============================================================================
+// 2. SCHEDULED TRIGGER (HOURLY DAILY REVIEW REMINDER)
+// ============================================================================
+
+/**
+ * Hourly `scheduledTrigger` handler.
+ * Checks each project with daily reminders enabled: if the current hour in the
+ * user's timezone matches their preferred review hour AND there are unreviewed
+ * proposals today, sets the `reminderDue` banner flag in KVS and optionally
+ * sends a notification to the configured Teams/Slack webhook URL.
+ */
+export async function reminderTrigger() {
+  const projectKeys = await listReminderProjects();
+  const checkedAt = new Date().toISOString();
+
+  for (const projectKey of projectKeys) {
+    try {
+      const settings = await getReminderSettingsRecord(projectKey);
+      if (!settings?.enabled) continue;
+
+      const [configuredHourStr] = String(settings.reviewTime || '17:30').split(':');
+      const targetHour = Number.parseInt(configuredHourStr, 10);
+      if (Number.isNaN(targetHour)) continue;
+
+      const currentHour = getCurrentHour({
+        timezone: settings.timezone,
+        timezoneOffsetMinutes: settings.timezoneOffsetMinutes,
+      });
+
+      if (currentHour !== targetHour) continue;
+
+      const dateKey = getDateKey(null, {
+        timezone: settings.timezone,
+        timezoneOffsetMinutes: settings.timezoneOffsetMinutes,
+      });
+
+      const updates = await listUpdatesForDate(dateKey, projectKey);
+      const pendingItems = updates.filter((item) => item.status === 'pending');
+      if (pendingItems.length === 0) continue;
+
+      const existingBanner = await getReminderBannerRecord(projectKey, dateKey);
+      let webhookSent = Boolean(existingBanner?.webhookSent);
+      let webhookError = existingBanner?.webhookError || null;
+
+      // Send optional Slack/Teams webhook notification at most once per day
+      if (settings.webhookUrl && !webhookSent) {
+        try {
+          const previewList = pendingItems
+            .slice(0, 3)
+            .map((item) =>
+              item.matchedTicketKey
+                ? `• ${item.matchedTicketKey} (${item.proposedAction})`
+                : `• New ticket: ${item.proposedTitle || 'Untracked work'}`
+            )
+            .join('\n');
+
+          const messageText = `SyncPulse Daily Review (${projectKey}): You have ${pendingItems.length} pending AI update(s) waiting for approval.\n${previewList}`;
+
+          const webhookRes = await forgeFetch(settings.webhookUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: `SyncPulse Daily Sync — ${projectKey}`,
+              text: messageText,
+            }),
+          });
+
+          if (webhookRes.ok) {
+            webhookSent = true;
+            webhookError = null;
+          } else {
+            webhookError = `Webhook returned HTTP ${webhookRes.status}`;
+          }
+        } catch (hookErr) {
+          webhookError = String(hookErr?.message || 'Webhook delivery failed');
+          console.warn(`SyncPulse reminder webhook failed for ${projectKey}:`, webhookError);
+        }
+      }
+
+      // Only re-raise banner if the user hasn't explicitly dismissed today's reminder
+      await setReminderBannerRecord(projectKey, dateKey, {
+        due: true,
+        dismissed: Boolean(existingBanner?.dismissed),
+        projectKey,
+        date: dateKey,
+        pendingCount: pendingItems.length,
+        reviewTime: settings.reviewTime,
+        triggeredAt: existingBanner?.triggeredAt || checkedAt,
+        lastCheckedAt: checkedAt,
+        webhookSent,
+        webhookError,
+      });
+    } catch (projectErr) {
+      console.error(`SyncPulse reminderTrigger error for ${projectKey}:`, projectErr);
+    }
+  }
+}
+
+// ============================================================================
+// 3. JIRA PROJECT PAGE UI RESOLVER (`@forge/resolver`)
+// ============================================================================
+
+const resolver = new Resolver();
+
+/**
+ * Resolves the Jira project key from either the frontend payload or Forge context.
+ */
+function resolveProjectKey(req) {
+  const key =
+    req?.payload?.projectKey ||
+    req?.context?.extension?.project?.key ||
+    '';
+  return sanitizeProjectKey(key);
+}
+
+/**
+ * Loads the complete Daily Sync inbox state in one round-trip for fast UI startup.
+ */
+resolver.define('getInboxState', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  const timezone = req?.payload?.timezone || null;
+  const timezoneOffsetMinutes =
+    typeof req?.payload?.timezoneOffsetMinutes === 'number'
+      ? req.payload.timezoneOffsetMinutes
+      : null;
+
+  const [inbox, reminderSettings] = await Promise.all([
+    buildPendingAndQuietState(projectKey, req?.payload?.date, {
+      allowAppFallback: false,
+      timezone,
+      timezoneOffsetMinutes,
+    }),
+    getReminderSettingsRecord(projectKey),
+  ]);
+
+  const reminderBanner = await getReminderBannerRecord(projectKey, inbox.date);
+
+  return {
+    ...inbox,
+    reminderSettings,
+    reminderBanner:
+      reminderBanner && reminderBanner.due && !reminderBanner.dismissed && inbox.pending.length > 0
+        ? reminderBanner
+        : null,
+  };
+});
+
+/**
+ * Applies a single pending proposal (with optional inline edits) to Jira.
+ */
+resolver.define('applyUpdate', async (req) => {
+  const { updateId, edits, date } = req.payload || {};
+  return await applyApprovedUpdate(updateId, edits || {}, {
+    allowAppFallback: false,
+    dateHint: date,
+  });
+});
+
+/**
+ * Dismisses a single pending proposal without touching Jira.
+ */
+resolver.define('dismissUpdate', async (req) => {
+  const { updateId, date } = req.payload || {};
+  const record = await findUpdateById(updateId, date);
+  if (!record) {
+    throw new Error(`Pending update "${updateId}" was not found.`);
+  }
+
+  const updated = await updateProposalRecord({
+    ...record,
+    status: 'dismissed',
+  });
+
+  // Clear reminder due banner if inbox is now empty
+  const remaining = (await listUpdatesForDate(record.date, record.projectKey)).filter(
+    (item) => item.status === 'pending'
+  );
+  if (remaining.length === 0) {
+    await setReminderBannerRecord(record.projectKey, record.date, null);
+  }
+
+  return { ok: true, update: updated };
+});
+
+/**
+ * Approves and applies all pending updates for today in sequence, honoring any
+ * inline comment/ticket edits currently typed in the UI.
+ */
+resolver.define('approveAll', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  const dateKey = getDateKey(req?.payload?.date);
+  const editsById = req?.payload?.editsById || {};
+
+  const updates = await listUpdatesForDate(dateKey, projectKey);
+  const pending = updates.filter((item) => item.status === 'pending');
+
+  const results = [];
+  let succeeded = 0;
+  let failed = 0;
+
+  for (const item of pending) {
+    try {
+      const edits = editsById[item.id] || {};
+      const res = await applyApprovedUpdate(item.storageKey || item.id, edits, {
+        allowAppFallback: false,
+        dateHint: dateKey,
+      });
+      succeeded += 1;
+      results.push({ id: item.id, ok: true, summary: res.appliedResult?.summary || 'Approved' });
+    } catch (err) {
+      failed += 1;
+      results.push({ id: item.id, ok: false, error: err?.message || 'Failed to apply' });
+    }
+  }
+
+  return {
+    ok: failed === 0,
+    total: pending.length,
+    succeeded,
+    failed,
+    results,
+  };
+});
+
+/**
+ * 1-click quick action on a Quiet Sprint Ticket (`in_progress`, `done`, or `note`).
+ * Updates Jira immediately on explicit click AND logs an approved manual sync record
+ * in KVS so the ticket leaves the Quiet list for today.
+ */
+resolver.define('quickUpdateQuietTicket', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  const { ticketKey, action, note, date } = req.payload || {};
+  const safeTicketKey = sanitizeIssueKey(ticketKey);
+  const dateKey = getDateKey(date);
+
+  const footerNote = 'Logged via SyncPulse (Quick Action) — human-approved daily sync.';
+  let transitionResult = null;
+  let commentText = String(note || '').trim();
+  let proposedAction = 'comment_only';
+
+  if (action === 'done') {
+    proposedAction = 'transition_done';
+    transitionResult = await transitionIssueStatus(safeTicketKey, 'done', {
+      allowAppFallback: false,
+    });
+    commentText = commentText || 'Marked Done during Daily Sync review.';
+  } else if (action === 'in_progress') {
+    proposedAction = 'keep_in_progress';
+    transitionResult = await transitionIssueStatus(safeTicketKey, 'in_progress', {
+      allowAppFallback: false,
+    });
+    commentText = commentText || 'Confirmed In Progress during Daily Sync review.';
+  } else if (action === 'note') {
+    proposedAction = 'comment_only';
+    if (!commentText) {
+      throw new Error('Please enter a short note before saving.');
+    }
+  } else {
+    throw new Error(`Unsupported quick action "${action}".`);
+  }
+
+  const commentRes = await addIssueComment(safeTicketKey, commentText, footerNote, {
+    allowAppFallback: false,
+  });
+
+  // Record an already-approved manual entry so this ticket is no longer considered quiet today
+  const saved = await saveProposedUpdateRecord({
+    projectKey,
+    date: dateKey,
+    sourceTool: 'manual',
+    matchedTicketKey: safeTicketKey,
+    candidateTickets: [],
+    proposedAction,
+    proposedComment: commentText,
+    confidence: 'high',
+    evidenceQuote: 'Quick update from Daily Sync quiet sprint tickets list.',
+  });
+
+  await updateProposalRecord({
+    ...saved,
+    status: 'approved',
+    appliedAt: new Date().toISOString(),
+    appliedResult: {
+      action: proposedAction,
+      issueKey: safeTicketKey,
+      commentId: commentRes.commentId,
+      transition: transitionResult,
+    },
+  });
+
+  const statusFragment = transitionResult?.transitioned
+    ? ` and moved to ${transitionResult.targetStatus}`
+    : '';
+
+  return {
+    ok: true,
+    summary: `Updated ${safeTicketKey}${statusFragment}.`,
+  };
+});
+
+/**
+ * Reads saved Daily Reminder settings for the current project.
+ */
+resolver.define('getReminderSettings', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  return await getReminderSettingsRecord(projectKey);
+});
+
+/**
+ * Saves Daily Reminder settings for the current project.
+ */
+resolver.define('saveReminderSettings', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  const saved = await saveReminderSettingsRecord(projectKey, req.payload || {});
+  return { ok: true, settings: saved };
+});
+
+/**
+ * Dismisses today's reminder due banner in KVS.
+ */
+resolver.define('dismissReminderBanner', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  const dateKey = getDateKey(req?.payload?.date);
+  const existing = await getReminderBannerRecord(projectKey, dateKey);
+  if (existing) {
+    await setReminderBannerRecord(projectKey, dateKey, {
+      ...existing,
+      dismissed: true,
+    });
+  }
+  return { ok: true };
+});
+
+/**
+ * Seeds 3 realistic Data Engineer demo proposals bound to real open tickets
+ * in the current project so judges can test approval, candidate switching,
+ * brainstorming guardrails, and untracked ticket creation immediately.
+ */
+resolver.define('loadDemoData', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  const dateKey = getDateKey(req?.payload?.date);
+
+  await clearDemoUpdatesForDate(dateKey, projectKey);
+  const { tickets } = await fetchActiveTickets(projectKey, { allowAppFallback: false });
+
+  const demoPayloads = buildDataEngineerDemoProposals(projectKey, tickets);
+  const created = [];
+  for (const proposal of demoPayloads) {
+    const saved = await saveProposedUpdateRecord({ ...proposal, date: dateKey });
+    created.push(saved);
+  }
+
+  return {
+    ok: true,
+    seededCount: created.length,
+    proposals: created,
+  };
+});
+
+/**
+ * Judge testing helper: parses a pasted AI chat summary against real open Jira
+ * tickets in this project using our keyword/entity matcher + strict classification
+ * guardrails, and queues the resulting proposals into the Daily Sync inbox.
+ */
+resolver.define('parseChatSummary', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  const { chatText, sourceTool = 'cursor', date } = req.payload || {};
+  if (!String(chatText || '').trim()) {
+    throw new Error('Paste an AI chat summary first.');
+  }
+
+  const dateKey = getDateKey(date);
+  const { tickets } = await fetchActiveTickets(projectKey, { allowAppFallback: false });
+  const proposals = parseChatSummaryToProposals(chatText, tickets, sourceTool, projectKey);
+
+  const created = [];
+  for (const proposal of proposals) {
+    const saved = await saveProposedUpdateRecord({ ...proposal, date: dateKey });
+    created.push(saved);
+  }
+
+  return {
+    ok: true,
+    queuedCount: created.length,
+    proposals: created,
+  };
+});
+
+export const handler = resolver.getDefinitions();

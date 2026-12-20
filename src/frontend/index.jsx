@@ -1,0 +1,1018 @@
+/**
+ * SyncPulse — Jira Project Page ("Daily Sync") built with Forge UI Kit (@forge/react).
+ *
+ * Features:
+ * 1. Header with pending count badge, Refresh, and Approve All button + Reminder Due banner.
+ * 2. Pending Review Inbox cards with Source & Confidence badges, candidate ticket switcher,
+ *    proposed action label, AI evidence quote, editable comment/title, Approve & Dismiss.
+ * 3. Quiet Sprint Tickets section with 1-click In Progress, Mark Done, and Add quick note.
+ * 4. Compact Daily Reminder Settings row (Enable toggle, Review Time HH:MM, Webhook URL, Save).
+ * 5. Collapsible Test / Demo Panel for judges ("Load Data Engineer Demo" + "Paste AI Chat Summary").
+ */
+import React, { useCallback, useEffect, useState } from 'react';
+import ForgeReconciler, {
+  Badge,
+  Box,
+  Button,
+  ButtonGroup,
+  Code,
+  EmptyState,
+  Heading,
+  HelperMessage,
+  Inline,
+  Label,
+  LoadingButton,
+  Lozenge,
+  SectionMessage,
+  SectionMessageAction,
+  Select,
+  Spinner,
+  Stack,
+  Text,
+  TextArea,
+  Textfield,
+  Toggle,
+  useProductContext,
+  xcss,
+} from '@forge/react';
+import { invoke } from '@forge/bridge';
+
+// ============================================================================
+// Design System styles using verified @atlaskit/forge-react-types ADS tokens
+// ============================================================================
+
+const pageContainerStyles = xcss({
+  paddingBlock: 'space.200',
+  paddingInline: 'space.100',
+});
+
+const cardStyles = xcss({
+  backgroundColor: 'elevation.surface.raised',
+  borderColor: 'color.border',
+  borderStyle: 'solid',
+  borderWidth: 'border.width',
+  borderRadius: 'radius.medium',
+  padding: 'space.200',
+});
+
+const sectionBoxStyles = xcss({
+  backgroundColor: 'elevation.surface.sunken',
+  borderColor: 'color.border',
+  borderStyle: 'solid',
+  borderWidth: 'border.width',
+  borderRadius: 'radius.medium',
+  padding: 'space.200',
+});
+
+const quoteBoxStyles = xcss({
+  backgroundColor: 'elevation.surface.sunken',
+  borderColor: 'color.border.information.subtle',
+  borderStyle: 'solid',
+  borderWidth: 'border.width',
+  borderRadius: 'radius.small',
+  padding: 'space.150',
+});
+
+const quietRowStyles = xcss({
+  backgroundColor: 'elevation.surface',
+  borderColor: 'color.border',
+  borderStyle: 'solid',
+  borderWidth: 'border.width',
+  borderRadius: 'radius.small',
+  padding: 'space.150',
+});
+
+// ============================================================================
+// Display metadata helpers
+// ============================================================================
+
+const SOURCE_META = {
+  copilot: { label: 'Copilot', appearance: 'information' },
+  cursor: { label: 'Cursor', appearance: 'discovery' },
+  claude: { label: 'Claude', appearance: 'warning' },
+  manual: { label: 'Manual', appearance: 'neutral' },
+};
+
+const CONFIDENCE_META = {
+  high: { label: 'High confidence', appearance: 'success' },
+  medium: { label: 'Medium confidence', appearance: 'warning' },
+  low: { label: 'Low confidence', appearance: 'danger' },
+};
+
+const ACTION_META = {
+  transition_done: { label: 'Move to Done', appearance: 'success' },
+  keep_in_progress: { label: 'Keep In Progress', appearance: 'information' },
+  comment_only: { label: 'Comment only', appearance: 'neutral' },
+  create_ticket: { label: 'Create ticket', appearance: 'discovery' },
+};
+
+const SOURCE_OPTIONS = [
+  { label: 'Cursor', value: 'cursor' },
+  { label: 'Microsoft Copilot', value: 'copilot' },
+  { label: 'Claude', value: 'claude' },
+  { label: 'Manual', value: 'manual' },
+];
+
+function getBrowserTimezone(productContext) {
+  if (productContext?.timezone) return productContext.timezone;
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch (_err) {
+    return 'UTC';
+  }
+}
+
+// ============================================================================
+// Main Daily Sync Project Page
+// ============================================================================
+
+const App = () => {
+  const context = useProductContext();
+  const projectKey = context?.extension?.project?.key || '';
+
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [inbox, setInbox] = useState(null);
+  const [feedback, setFeedback] = useState(null); // { appearance, title, message }
+
+  // Per-card local editable state keyed by update.id
+  const [commentDrafts, setCommentDrafts] = useState({});
+  const [titleDrafts, setTitleDrafts] = useState({});
+  const [ticketOverrides, setTicketOverrides] = useState({});
+  const [busyCardIds, setBusyCardIds] = useState({});
+  const [approvingAll, setApprovingAll] = useState(false);
+
+  // Quiet ticket quick-note state
+  const [quietBusyKeys, setQuietBusyKeys] = useState({});
+  const [openNoteKey, setOpenNoteKey] = useState(null);
+  const [quietNoteText, setQuietNoteText] = useState('');
+
+  // Daily reminder settings state
+  const [reminderEnabled, setReminderEnabled] = useState(false);
+  const [reviewTime, setReviewTime] = useState('17:30');
+  const [webhookUrl, setWebhookUrl] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
+
+  // Collapsible Judge / Demo panel state
+  const [demoPanelOpen, setDemoPanelOpen] = useState(false);
+  const [seedingDemo, setSeedingDemo] = useState(false);
+  const [chatSource, setChatSource] = useState(SOURCE_OPTIONS[0]);
+  const [chatSummaryText, setChatSummaryText] = useState('');
+  const [parsingChat, setParsingChat] = useState(false);
+
+  const loadInbox = useCallback(
+    async ({ silent = false } = {}) => {
+      if (!projectKey) return;
+      if (silent) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      try {
+        const tz = getBrowserTimezone(context);
+        const offset = new Date().getTimezoneOffset();
+        const data = await invoke('getInboxState', {
+          projectKey,
+          timezone: tz,
+          timezoneOffsetMinutes: offset,
+        });
+        setInbox(data);
+
+        // Initialize editable drafts for newly arrived pending items
+        const nextComments = {};
+        const nextTitles = {};
+        for (const item of data.pending || []) {
+          nextComments[item.id] = item.proposedComment || '';
+          if (item.proposedTitle) {
+            nextTitles[item.id] = item.proposedTitle;
+          }
+        }
+        setCommentDrafts(nextComments);
+        setTitleDrafts(nextTitles);
+        setTicketOverrides({});
+
+        if (data.reminderSettings) {
+          setReminderEnabled(Boolean(data.reminderSettings.enabled));
+          setReviewTime(data.reminderSettings.reviewTime || '17:30');
+          setWebhookUrl(data.reminderSettings.webhookUrl || '');
+        }
+      } catch (err) {
+        setFeedback({
+          appearance: 'error',
+          title: 'Could not load Daily Sync inbox',
+          message: err?.message || 'Unexpected error communicating with Jira.',
+        });
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [projectKey, context]
+  );
+
+  useEffect(() => {
+    if (projectKey) {
+      loadInbox();
+    }
+  }, [projectKey, loadInbox]);
+
+  const setCardBusy = (id, isBusy) => {
+    setBusyCardIds((prev) => ({ ...prev, [id]: isBusy }));
+  };
+
+  // Approve a single card with any inline edits (comment, title, candidate ticket switch)
+  const handleApproveCard = async (item) => {
+    setCardBusy(item.id, true);
+    setFeedback(null);
+    try {
+      const selectedTicket =
+        ticketOverrides[item.id] !== undefined
+          ? ticketOverrides[item.id]
+          : item.matchedTicketKey;
+
+      const edits = {
+        projectKey,
+        matchedTicketKey: selectedTicket,
+        proposedAction: item.proposedAction,
+        proposedComment: commentDrafts[item.id] ?? item.proposedComment,
+        proposedTitle: titleDrafts[item.id] ?? item.proposedTitle,
+      };
+
+      const res = await invoke('applyUpdate', {
+        updateId: item.storageKey || item.id,
+        date: inbox?.date,
+        edits,
+      });
+
+      setFeedback({
+        appearance: 'success',
+        title: 'Update applied to Jira',
+        message: res?.appliedResult?.summary || 'Approved and synced to Jira.',
+      });
+      await loadInbox({ silent: true });
+    } catch (err) {
+      setFeedback({
+        appearance: 'error',
+        title: 'Could not apply update',
+        message: err?.message || 'Jira API request failed.',
+      });
+    } finally {
+      setCardBusy(item.id, false);
+    }
+  };
+
+  // Dismiss a single card without mutating Jira
+  const handleDismissCard = async (item) => {
+    setCardBusy(item.id, true);
+    setFeedback(null);
+    try {
+      await invoke('dismissUpdate', {
+        updateId: item.storageKey || item.id,
+        date: inbox?.date,
+      });
+      setFeedback({
+        appearance: 'information',
+        title: 'Proposal dismissed',
+        message: 'Removed from today’s inbox. No changes were made in Jira.',
+      });
+      await loadInbox({ silent: true });
+    } catch (err) {
+      setFeedback({
+        appearance: 'error',
+        title: 'Could not dismiss proposal',
+        message: err?.message || 'Unexpected error.',
+      });
+    } finally {
+      setCardBusy(item.id, false);
+    }
+  };
+
+  // Approve all pending updates in sequence, forwarding every inline edit
+  const handleApproveAll = async () => {
+    if (!inbox?.pending?.length) return;
+    setApprovingAll(true);
+    setFeedback(null);
+    try {
+      const editsById = {};
+      for (const item of inbox.pending) {
+        editsById[item.id] = {
+          projectKey,
+          matchedTicketKey:
+            ticketOverrides[item.id] !== undefined
+              ? ticketOverrides[item.id]
+              : item.matchedTicketKey,
+          proposedAction: item.proposedAction,
+          proposedComment: commentDrafts[item.id] ?? item.proposedComment,
+          proposedTitle: titleDrafts[item.id] ?? item.proposedTitle,
+        };
+      }
+
+      const res = await invoke('approveAll', {
+        projectKey,
+        date: inbox.date,
+        editsById,
+      });
+
+      setFeedback({
+        appearance: res.failed > 0 ? 'warning' : 'success',
+        title:
+          res.failed > 0
+            ? `Applied ${res.succeeded} of ${res.total} updates`
+            : `All ${res.succeeded} updates applied to Jira`,
+        message:
+          res.failed > 0
+            ? `${res.failed} update(s) failed and remain in your inbox for review.`
+            : 'Your sprint board is up to date.',
+      });
+      await loadInbox({ silent: true });
+    } catch (err) {
+      setFeedback({
+        appearance: 'error',
+        title: 'Approve all failed',
+        message: err?.message || 'Unexpected error.',
+      });
+    } finally {
+      setApprovingAll(false);
+    }
+  };
+
+  // 1-click quick action on a Quiet Sprint Ticket
+  const handleQuietQuickAction = async (ticketKey, action, note = '') => {
+    setQuietBusyKeys((prev) => ({ ...prev, [ticketKey]: true }));
+    setFeedback(null);
+    try {
+      const res = await invoke('quickUpdateQuietTicket', {
+        projectKey,
+        ticketKey,
+        action,
+        note,
+        date: inbox?.date,
+      });
+      setOpenNoteKey(null);
+      setQuietNoteText('');
+      setFeedback({
+        appearance: 'success',
+        title: 'Quiet ticket updated',
+        message: res?.summary || `Updated ${ticketKey}.`,
+      });
+      await loadInbox({ silent: true });
+    } catch (err) {
+      setFeedback({
+        appearance: 'error',
+        title: `Could not update ${ticketKey}`,
+        message: err?.message || 'Jira API request failed.',
+      });
+    } finally {
+      setQuietBusyKeys((prev) => ({ ...prev, [ticketKey]: false }));
+    }
+  };
+
+  // Save Daily Reminder settings
+  const handleSaveReminderSettings = async () => {
+    setSavingSettings(true);
+    setFeedback(null);
+    try {
+      const res = await invoke('saveReminderSettings', {
+        projectKey,
+        enabled: reminderEnabled,
+        reviewTime: reviewTime.trim(),
+        timezone: getBrowserTimezone(context),
+        timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+        webhookUrl: webhookUrl.trim(),
+      });
+      setFeedback({
+        appearance: 'success',
+        title: 'Daily reminder settings saved',
+        message: res?.settings?.enabled
+          ? `Hourly check enabled for ${res.settings.reviewTime} (${res.settings.timezone}).`
+          : 'Daily review reminders are paused.',
+      });
+    } catch (err) {
+      setFeedback({
+        appearance: 'error',
+        title: 'Invalid reminder settings',
+        message: err?.message || 'Could not save reminder settings.',
+      });
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  // Dismiss today's reminder due banner
+  const handleDismissBanner = async () => {
+    try {
+      await invoke('dismissReminderBanner', {
+        projectKey,
+        date: inbox?.date,
+      });
+      setInbox((prev) => (prev ? { ...prev, reminderBanner: null } : prev));
+    } catch (_err) {
+      // Ignore dismiss error silently
+    }
+  };
+
+  // Judge Demo: Seed the 3 realistic Data Engineer proposals
+  const handleLoadDemoData = async () => {
+    setSeedingDemo(true);
+    setFeedback(null);
+    try {
+      const res = await invoke('loadDemoData', {
+        projectKey,
+        date: inbox?.date,
+      });
+      setFeedback({
+        appearance: 'success',
+        title: 'Data Engineer demo loaded',
+        message: `Queued ${res.seededCount} proposals (fct_orders Done, dim_customer brainstorming comment, and untracked Airflow alert). Nothing has changed in Jira until you click Approve.`,
+      });
+      await loadInbox({ silent: true });
+    } catch (err) {
+      setFeedback({
+        appearance: 'error',
+        title: 'Could not load demo data',
+        message: err?.message || 'Unexpected error.',
+      });
+    } finally {
+      setSeedingDemo(false);
+    }
+  };
+
+  // Judge Demo: Parse pasted AI chat summary against real open Jira issues
+  const handleParseChatSummary = async () => {
+    if (!chatSummaryText.trim()) return;
+    setParsingChat(true);
+    setFeedback(null);
+    try {
+      const res = await invoke('parseChatSummary', {
+        projectKey,
+        sourceTool: chatSource?.value || 'cursor',
+        chatText: chatSummaryText,
+        date: inbox?.date,
+      });
+      setChatSummaryText('');
+      setFeedback({
+        appearance: 'success',
+        title: `Queued ${res.queuedCount} proposal(s) from AI chat`,
+        message: 'Review the matched tickets, confidence levels, and comments below before approving.',
+      });
+      await loadInbox({ silent: true });
+    } catch (err) {
+      setFeedback({
+        appearance: 'error',
+        title: 'Could not analyze AI chat summary',
+        message: err?.message || 'Unexpected error.',
+      });
+    } finally {
+      setParsingChat(false);
+    }
+  };
+
+  if (!context || loading) {
+    return (
+      <Box xcss={pageContainerStyles}>
+        <Inline space="space.150" alignBlock="center">
+          <Spinner size="medium" />
+          <Text>Loading SyncPulse Daily Sync inbox...</Text>
+        </Inline>
+      </Box>
+    );
+  }
+
+  const pendingItems = inbox?.pending || [];
+  const quietTickets = inbox?.quietTickets || [];
+  const activeTicketMap = new Map((inbox?.activeTickets || []).map((t) => [t.key, t]));
+  const reminderBanner = inbox?.reminderBanner || null;
+
+  return (
+    <Box xcss={pageContainerStyles}>
+      <Stack space="space.300">
+        {/* ================================================================
+            HEADER BAR
+           ================================================================ */}
+        <Inline spread="space-between" alignBlock="center" shouldWrap>
+          <Stack space="space.050">
+            <Inline space="space.100" alignBlock="center">
+              <Heading as="h1" size="large">
+                Daily Sync
+              </Heading>
+              <Badge appearance={pendingItems.length > 0 ? 'primary' : 'default'}>
+                {pendingItems.length}
+              </Badge>
+              <Lozenge appearance="information">{projectKey}</Lozenge>
+            </Inline>
+            <Text color="color.text.subtle">
+              AI-to-Jira reconciliation inbox for {inbox?.date || 'today'} — nothing changes in Jira until you approve it.
+            </Text>
+          </Stack>
+
+          <ButtonGroup label="Inbox actions">
+            <LoadingButton
+              appearance="subtle"
+              isLoading={refreshing}
+              onClick={() => loadInbox({ silent: true })}
+            >
+              Refresh
+            </LoadingButton>
+            <LoadingButton
+              appearance="primary"
+              isDisabled={pendingItems.length === 0}
+              isLoading={approvingAll}
+              onClick={handleApproveAll}
+            >
+              {`Approve all (${pendingItems.length})`}
+            </LoadingButton>
+          </ButtonGroup>
+        </Inline>
+
+        {/* ================================================================
+            DAILY REMINDER BANNER (from hourly scheduledTrigger)
+           ================================================================ */}
+        {reminderBanner && (
+          <SectionMessage
+            appearance="warning"
+            title={`Daily Sync reminder (${reminderBanner.reviewTime})`}
+            actions={[
+              <SectionMessageAction key="dismiss-reminder" onClick={handleDismissBanner}>
+                Dismiss reminder
+              </SectionMessageAction>,
+            ]}
+          >
+            <Text>
+              You have {pendingItems.length} pending AI work proposal(s) waiting for review in{' '}
+              {projectKey}. Approve or dismiss them so your sprint board stays accurate.
+            </Text>
+          </SectionMessage>
+        )}
+
+        {/* ================================================================
+            OPERATION FEEDBACK BANNER
+           ================================================================ */}
+        {feedback && (
+          <SectionMessage
+            appearance={feedback.appearance}
+            title={feedback.title}
+            actions={[
+              <SectionMessageAction key="close-feedback" onClick={() => setFeedback(null)}>
+                Dismiss
+              </SectionMessageAction>,
+            ]}
+          >
+            <Text>{feedback.message}</Text>
+          </SectionMessage>
+        )}
+
+        {/* ================================================================
+            PENDING REVIEW INBOX
+           ================================================================ */}
+        <Stack space="space.150">
+          <Inline spread="space-between" alignBlock="center">
+            <Heading as="h2" size="medium">
+              Pending Review Inbox
+            </Heading>
+            <Text color="color.text.subtle">
+              {`Approved today: ${inbox?.counts?.approvedToday || 0} • Dismissed: ${inbox?.counts?.dismissedToday || 0}`}
+            </Text>
+          </Inline>
+
+          {pendingItems.length === 0 ? (
+            <Box xcss={sectionBoxStyles}>
+              <EmptyState
+                header="Inbox clear — no pending AI updates"
+                description="Proposals from Microsoft Copilot, Cursor, Claude, or Rovo will appear here for your approval. Use the Test / Demo Panel below to load sample proposals or paste an AI chat summary."
+                primaryAction={
+                  <Button
+                    appearance="primary"
+                    onClick={() => setDemoPanelOpen(true)}
+                  >
+                    Open Test / Demo Panel
+                  </Button>
+                }
+              />
+            </Box>
+          ) : (
+            <Stack space="space.200">
+              {pendingItems.map((item) => {
+                const sourceInfo = SOURCE_META[item.sourceTool] || SOURCE_META.manual;
+                const confidenceInfo =
+                  CONFIDENCE_META[item.confidence] || CONFIDENCE_META.medium;
+                const actionInfo =
+                  ACTION_META[item.proposedAction] || ACTION_META.comment_only;
+
+                const selectedTicketKey =
+                  ticketOverrides[item.id] !== undefined
+                    ? ticketOverrides[item.id]
+                    : item.matchedTicketKey;
+
+                const liveTicket = selectedTicketKey
+                  ? activeTicketMap.get(selectedTicketKey)
+                  : null;
+
+                // Build clickable candidate switcher list combining original match + candidates
+                const allSwitchKeys = Array.from(
+                  new Set(
+                    [item.matchedTicketKey, ...(item.candidateTickets || [])].filter(Boolean)
+                  )
+                );
+                const showCandidateSwitcher =
+                  item.proposedAction !== 'create_ticket' &&
+                  Array.isArray(item.candidateTickets) &&
+                  item.candidateTickets.length > 0;
+
+                const isBusy = Boolean(busyCardIds[item.id]) || approvingAll;
+
+                return (
+                  <Box key={item.id} xcss={cardStyles}>
+                    <Stack space="space.150">
+                      {/* Top badges row */}
+                      <Inline spread="space-between" alignBlock="center" shouldWrap>
+                        <Inline space="space.100" alignBlock="center" shouldWrap>
+                          <Lozenge appearance={sourceInfo.appearance}>
+                            {sourceInfo.label}
+                          </Lozenge>
+                          <Lozenge appearance={confidenceInfo.appearance}>
+                            {confidenceInfo.label}
+                          </Lozenge>
+                          <Lozenge appearance={actionInfo.appearance}>
+                            {actionInfo.label}
+                          </Lozenge>
+                        </Inline>
+
+                        <ButtonGroup label="Proposal actions">
+                          <LoadingButton
+                            appearance="primary"
+                            isLoading={isBusy}
+                            onClick={() => handleApproveCard(item)}
+                          >
+                            Approve
+                          </LoadingButton>
+                          <Button
+                            appearance="subtle"
+                            isDisabled={isBusy}
+                            onClick={() => handleDismissCard(item)}
+                          >
+                            Dismiss
+                          </Button>
+                        </ButtonGroup>
+                      </Inline>
+
+                      {/* Matched ticket header OR Untracked new ticket title editor */}
+                      {item.proposedAction === 'create_ticket' || !selectedTicketKey ? (
+                        <Stack space="space.075">
+                          <Text weight="bold">Untracked work — Create new ticket</Text>
+                          <Label labelFor={`title-${item.id}`}>New Jira Task title</Label>
+                          <Textfield
+                            id={`title-${item.id}`}
+                            value={titleDrafts[item.id] ?? item.proposedTitle ?? ''}
+                            onChange={(e) =>
+                              setTitleDrafts((prev) => ({
+                                ...prev,
+                                [item.id]: e.target.value,
+                              }))
+                            }
+                            placeholder="Short title for the new Jira Task"
+                          />
+                        </Stack>
+                      ) : (
+                        <Stack space="space.075">
+                          <Inline space="space.100" alignBlock="center" shouldWrap>
+                            <Code>{selectedTicketKey}</Code>
+                            <Text weight="bold">
+                              {liveTicket?.summary ||
+                                item.matchedTicketSummary ||
+                                'Matched Jira issue'}
+                            </Text>
+                            {liveTicket?.status && (
+                              <Lozenge appearance="neutral">{liveTicket.status}</Lozenge>
+                            )}
+                          </Inline>
+
+                          {/* Clickable candidate ticket switcher when confidence is medium/low */}
+                          {showCandidateSwitcher && (
+                            <Inline space="space.100" alignBlock="center" shouldWrap>
+                              <Text color="color.text.subtle">Switch target ticket:</Text>
+                              {allSwitchKeys.map((candidateKey) => {
+                                const isSelected = candidateKey === selectedTicketKey;
+                                const candidateInfo = activeTicketMap.get(candidateKey);
+                                const shortLabel = candidateInfo?.summary
+                                  ? `${candidateKey} — ${candidateInfo.summary.slice(0, 32)}${candidateInfo.summary.length > 32 ? '...' : ''}`
+                                  : candidateKey;
+                                return (
+                                  <Button
+                                    key={candidateKey}
+                                    appearance={isSelected ? 'primary' : 'default'}
+                                    spacing="compact"
+                                    isDisabled={isBusy}
+                                    onClick={() =>
+                                      setTicketOverrides((prev) => ({
+                                        ...prev,
+                                        [item.id]: candidateKey,
+                                      }))
+                                    }
+                                  >
+                                    {shortLabel}
+                                  </Button>
+                                );
+                              })}
+                            </Inline>
+                          )}
+                        </Stack>
+                      )}
+
+                      {/* Evidence quote from AI chat */}
+                      <Box xcss={quoteBoxStyles}>
+                        <Stack space="space.050">
+                          <Text weight="semibold" color="color.text.subtle">
+                            Evidence from AI chat
+                          </Text>
+                          <Text>{item.evidenceQuote}</Text>
+                        </Stack>
+                      </Box>
+
+                      {/* Editable Jira comment */}
+                      <Stack space="space.050">
+                        <Label labelFor={`comment-${item.id}`}>
+                          {item.proposedAction === 'create_ticket'
+                            ? 'New ticket description'
+                            : 'Comment to post in Jira'}
+                        </Label>
+                        <TextArea
+                          id={`comment-${item.id}`}
+                          minimumRows={2}
+                          value={commentDrafts[item.id] ?? item.proposedComment ?? ''}
+                          onChange={(e) =>
+                            setCommentDrafts((prev) => ({
+                              ...prev,
+                              [item.id]: e.target.value,
+                            }))
+                          }
+                        />
+                      </Stack>
+                    </Stack>
+                  </Box>
+                );
+              })}
+            </Stack>
+          )}
+        </Stack>
+
+        {/* ================================================================
+            QUIET SPRINT TICKETS (NO AI ACTIVITY TODAY)
+           ================================================================ */}
+        <Box xcss={sectionBoxStyles}>
+          <Stack space="space.150">
+            <Inline spread="space-between" alignBlock="center" shouldWrap>
+              <Inline space="space.100" alignBlock="center">
+                <Heading as="h2" size="medium">
+                  Quiet Sprint Tickets (no AI activity today)
+                </Heading>
+                <Badge appearance="default">{quietTickets.length}</Badge>
+              </Inline>
+              <Text color="color.text.subtle">
+                {inbox?.ticketScope === 'open_sprint'
+                  ? 'Active sprint tickets without logged AI updates today'
+                  : 'Open project tickets without logged AI updates today'}
+              </Text>
+            </Inline>
+
+            {quietTickets.length === 0 ? (
+              <Text color="color.text.subtle">
+                Every open ticket in {projectKey} already has activity logged today.
+              </Text>
+            ) : (
+              <Stack space="space.100">
+                {quietTickets.slice(0, 12).map((ticket) => {
+                  const isBusy = Boolean(quietBusyKeys[ticket.key]);
+                  const isNoteOpen = openNoteKey === ticket.key;
+
+                  return (
+                    <Box key={ticket.key} xcss={quietRowStyles}>
+                      <Stack space="space.100">
+                        <Inline spread="space-between" alignBlock="center" shouldWrap>
+                          <Inline space="space.100" alignBlock="center" shouldWrap>
+                            <Code>{ticket.key}</Code>
+                            <Text weight="semibold">{ticket.summary}</Text>
+                            <Lozenge appearance="neutral">{ticket.status}</Lozenge>
+                            <Text color="color.text.subtle">{ticket.assignee}</Text>
+                          </Inline>
+
+                          <ButtonGroup label={`Quick actions for ${ticket.key}`}>
+                            <LoadingButton
+                              appearance="subtle"
+                              spacing="compact"
+                              isLoading={isBusy}
+                              onClick={() => handleQuietQuickAction(ticket.key, 'in_progress')}
+                            >
+                              In Progress
+                            </LoadingButton>
+                            <LoadingButton
+                              appearance="subtle"
+                              spacing="compact"
+                              isLoading={isBusy}
+                              onClick={() => handleQuietQuickAction(ticket.key, 'done')}
+                            >
+                              Mark Done
+                            </LoadingButton>
+                            <Button
+                              appearance="default"
+                              spacing="compact"
+                              isDisabled={isBusy}
+                              onClick={() => {
+                                if (isNoteOpen) {
+                                  setOpenNoteKey(null);
+                                  setQuietNoteText('');
+                                } else {
+                                  setOpenNoteKey(ticket.key);
+                                  setQuietNoteText('');
+                                }
+                              }}
+                            >
+                              {isNoteOpen ? 'Cancel note' : 'Add quick note'}
+                            </Button>
+                          </ButtonGroup>
+                        </Inline>
+
+                        {isNoteOpen && (
+                          <Inline space="space.100" alignBlock="center">
+                            <Textfield
+                              id={`quiet-note-${ticket.key}`}
+                              placeholder={`Quick update note for ${ticket.key}...`}
+                              value={quietNoteText}
+                              onChange={(e) => setQuietNoteText(e.target.value)}
+                            />
+                            <LoadingButton
+                              appearance="primary"
+                              spacing="compact"
+                              isDisabled={!quietNoteText.trim()}
+                              isLoading={isBusy}
+                              onClick={() =>
+                                handleQuietQuickAction(ticket.key, 'note', quietNoteText)
+                              }
+                            >
+                              Post note
+                            </LoadingButton>
+                          </Inline>
+                        )}
+                      </Stack>
+                    </Box>
+                  );
+                })}
+              </Stack>
+            )}
+          </Stack>
+        </Box>
+
+        {/* ================================================================
+            DAILY REMINDER SETTINGS (COMPACT ROW)
+           ================================================================ */}
+        <Box xcss={cardStyles}>
+          <Stack space="space.150">
+            <Heading as="h2" size="small">
+              Daily Reminder Settings
+            </Heading>
+            <Inline space="space.200" alignBlock="end" shouldWrap>
+              <Stack space="space.050">
+                <Label labelFor="reminder-enabled-toggle">Enable reminder</Label>
+                <Toggle
+                  id="reminder-enabled-toggle"
+                  isChecked={reminderEnabled}
+                  onChange={() => setReminderEnabled((prev) => !prev)}
+                />
+              </Stack>
+
+              <Stack space="space.050">
+                <Label labelFor="reminder-time-input">Review time (HH:MM)</Label>
+                <Textfield
+                  id="reminder-time-input"
+                  width="small"
+                  value={reviewTime}
+                  placeholder="17:30"
+                  onChange={(e) => setReviewTime(e.target.value)}
+                />
+              </Stack>
+
+              <Stack space="space.050" grow="fill">
+                <Label labelFor="reminder-webhook-input">
+                  Optional Teams / Slack Webhook URL
+                </Label>
+                <Textfield
+                  id="reminder-webhook-input"
+                  value={webhookUrl}
+                  placeholder="https://hooks.slack.com/services/..."
+                  onChange={(e) => setWebhookUrl(e.target.value)}
+                />
+              </Stack>
+
+              <LoadingButton
+                appearance="primary"
+                isLoading={savingSettings}
+                onClick={handleSaveReminderSettings}
+              >
+                Save
+              </LoadingButton>
+            </Inline>
+            <HelperMessage>
+              Hourly scheduled trigger checks whether your local hour matches the review time and unreviewed updates exist today.
+            </HelperMessage>
+          </Stack>
+        </Box>
+
+        {/* ================================================================
+            COLLAPSIBLE TEST / DEMO PANEL (FOR JUDGES)
+           ================================================================ */}
+        <Box xcss={sectionBoxStyles}>
+          <Stack space="space.150">
+            <Inline spread="space-between" alignBlock="center">
+              <Stack space="space.025">
+                <Heading as="h2" size="small">
+                  Test / Demo Panel (for judges)
+                </Heading>
+                <Text color="color.text.subtle">
+                  Seed realistic Data Engineer proposals or paste any AI chat summary to test live ticket matching.
+                </Text>
+              </Stack>
+              <Button
+                appearance="default"
+                onClick={() => setDemoPanelOpen((prev) => !prev)}
+              >
+                {demoPanelOpen ? 'Hide Demo Panel' : 'Expand Demo Panel'}
+              </Button>
+            </Inline>
+
+            {demoPanelOpen && (
+              <Stack space="space.200">
+                {/* Seed 3 realistic Data Engineer demo cases */}
+                <Box xcss={cardStyles}>
+                  <Inline spread="space-between" alignBlock="center" shouldWrap>
+                    <Stack space="space.050">
+                      <Text weight="bold">1-Click Data Engineer Demo</Text>
+                      <Text color="color.text.subtle">
+                        Seeds 3 proposals bound to real open tickets in {projectKey}: (1) High-confidence Done on fct_orders duplicate fix, (2) Medium-confidence brainstorming-only comment on dim_customer dbt model with candidate switcher, (3) Untracked Airflow SLA alert new task.
+                      </Text>
+                    </Stack>
+                    <LoadingButton
+                      appearance="primary"
+                      isLoading={seedingDemo}
+                      onClick={handleLoadDemoData}
+                    >
+                      Load Data Engineer Demo
+                    </LoadingButton>
+                  </Inline>
+                </Box>
+
+                {/* Paste AI Chat Summary live matcher */}
+                <Box xcss={cardStyles}>
+                  <Stack space="space.150">
+                    <Text weight="bold">Paste AI Chat Summary</Text>
+                    <Text color="color.text.subtle">
+                      Paste notes from Copilot, Cursor, or Claude (separate multiple work items with blank lines or bullets). SyncPulse matches exact keys or technical entities against real open tickets in {projectKey} and enforces the no-Done-from-brainstorming rule.
+                    </Text>
+
+                    <Stack space="space.050">
+                      <Label labelFor="chat-source-select">Source AI tool</Label>
+                      <Select
+                        inputId="chat-source-select"
+                        options={SOURCE_OPTIONS}
+                        value={chatSource}
+                        onChange={(option) => option && setChatSource(option)}
+                      />
+                    </Stack>
+
+                    <Stack space="space.050">
+                      <Label labelFor="chat-summary-textarea">AI chat summary</Label>
+                      <TextArea
+                        id="chat-summary-textarea"
+                        minimumRows={4}
+                        placeholder={
+                          '- Fixed duplicate rows in fct_orders, all dbt tests pass and PR merged.\n- Brainstorming incremental strategy for dim_customer — haven\'t implemented changes yet.\n- Triaged nightly Airflow SLA alert on revenue_mart DAG.'
+                        }
+                        value={chatSummaryText}
+                        onChange={(e) => setChatSummaryText(e.target.value)}
+                      />
+                    </Stack>
+
+                    <Inline alignInline="end">
+                      <LoadingButton
+                        appearance="primary"
+                        isDisabled={!chatSummaryText.trim()}
+                        isLoading={parsingChat}
+                        onClick={handleParseChatSummary}
+                      >
+                        Analyze & Queue Proposals
+                      </LoadingButton>
+                    </Inline>
+                  </Stack>
+                </Box>
+              </Stack>
+            )}
+          </Stack>
+        </Box>
+      </Stack>
+    </Box>
+  );
+};
+
+ForgeReconciler.render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);

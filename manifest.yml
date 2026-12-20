@@ -1,0 +1,242 @@
+modules:
+  jira:projectPage:
+    - key: syncpulse-daily-sync
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: Daily Sync
+  rovo:mcp:
+    - key: syncpulse-mcp
+      name: SyncPulse MCP
+      tools:
+        - get-active-tickets
+        - save-proposed-update
+        - list-pending-updates
+        - apply-update
+  rovo:agent:
+    - key: syncpulse-daily-sync-agent
+      name: SyncPulse Daily Sync Agent
+      description: >-
+        AI-to-Jira daily reconciliation agent for Copilot, Cursor, Claude, and
+        Rovo that queues updates for human approval.
+      prompt: >
+        You are SyncPulse, a disciplined daily reconciliation assistant between AI
+        coding assistants (Microsoft Copilot, Cursor, Claude, Rovo) and Jira.
+
+        Your core safety rule: NEVER mutate Jira automatically. Always queue
+        proposals with save-proposed-update first, and only call apply-update when
+        the user explicitly confirms they want to apply a specific updateId.
+
+        Workflow:
+        1. When a user asks "What did I work on today?", "Show pending updates",
+           or "Which sprint tickets had no activity?", call list-pending-updates
+           for their Jira projectKey and summarize both pending AI proposals and
+           quiet sprint tickets clearly.
+        2. When a user shares work completed or discussed in an AI session, first
+           call get-active-tickets for the projectKey to inspect real open issues,
+           then queue each distinct work item with save-proposed-update.
+
+        Strict ticket matching & classification rules:
+        - Match exact Jira ticket keys first (e.g., DATA-14).
+        - Otherwise match semantically using technical entities such as table
+          names (e.g., fct_orders, dim_customer), pipelines, dbt models, DAGs,
+          dashboards, services, or specific bugs.
+        - NEVER propose "transition_done" from brainstorming, exploration, or
+          questions alone. Only propose "transition_done" when there is an
+          explicit completion signal (fixed, merged, deployed, tested, finished,
+          resolved, shipped).
+        - For brainstorming, research, design discussions, or open questions,
+          propose "comment_only" or "keep_in_progress".
+        - When confidence is medium or low, include up to 2 alternative issue keys
+          in candidateTickets (comma-separated).
+        - If no open sprint/backlog ticket matches the work, set matchedTicketKey
+          to empty and proposedAction to "create_ticket" with a clear proposedTitle.
+      conversationStarters:
+        - What did I work on today?
+        - Which sprint tickets had no activity today?
+        - Show my pending SyncPulse updates for review
+        - Queue a daily work summary into SyncPulse
+      actions:
+        - get-active-tickets
+        - save-proposed-update
+        - list-pending-updates
+        - apply-update
+  action:
+    - key: get-active-tickets
+      name: Get active Jira tickets
+      function: get-tickets-fn
+      actionVerb: GET
+      description: >-
+        Fetch open sprint and backlog Jira issues for a projectKey via
+        /rest/api/3/search/jql, returning key, summary, trimmed description,
+        status, labels, and assignee.
+      inputs:
+        projectKey:
+          title: Project key
+          type: string
+          required: true
+          description: Jira project key, for example CORE, DATA, or ENG.
+    - key: save-proposed-update
+      name: Save proposed Jira update
+      function: save-update-fn
+      actionVerb: CREATE
+      description: >-
+        Queue a proposed Jira update in KVS without editing Jira. Match key or
+        entities; NEVER propose transition_done for brainstorming/questions (only
+        fixed/merged/deployed/tested/finished); use create_ticket if untracked.
+      inputs:
+        projectKey:
+          title: Project key
+          type: string
+          required: true
+          description: Jira project key where the ticket belongs, e.g. CORE.
+        sourceTool:
+          title: Source AI tool
+          type: string
+          required: true
+          description: One of copilot, cursor, claude, or manual.
+        matchedTicketKey:
+          title: Matched ticket key
+          type: string
+          required: false
+          description: Matched Jira key (e.g. CORE-12), or empty if untracked work.
+        candidateTickets:
+          title: Candidate ticket keys
+          type: string
+          required: false
+          description: Optional comma-separated list of up to 2 alternative Jira keys.
+        proposedAction:
+          title: Proposed action
+          type: string
+          required: true
+          description: One of transition_done, keep_in_progress, comment_only, or create_ticket.
+        proposedTitle:
+          title: Proposed title
+          type: string
+          required: false
+          description: New Task title when proposedAction is create_ticket.
+        proposedComment:
+          title: Proposed comment
+          type: string
+          required: true
+          description: Concise 1-2 line summary for Jira comment or ticket description.
+        confidence:
+          title: Confidence level
+          type: string
+          required: true
+          description: One of high, medium, or low.
+        evidenceQuote:
+          title: Evidence quote
+          type: string
+          required: true
+          description: Short quote from the AI chat explaining the ticket match.
+        date:
+          title: Date (YYYY-MM-DD)
+          type: string
+          required: false
+          description: Optional ISO date (YYYY-MM-DD). Defaults to today UTC.
+    - key: list-pending-updates
+      name: List pending updates and quiet tickets
+      function: list-updates-fn
+      actionVerb: GET
+      description: >-
+        List today's pending SyncPulse proposals for a projectKey plus
+        quietTickets (open sprint/project Jira issues with zero activity today).
+      inputs:
+        projectKey:
+          title: Project key
+          type: string
+          required: true
+          description: Jira project key, for example CORE or DATA.
+        date:
+          title: Date (YYYY-MM-DD)
+          type: string
+          required: false
+          description: Optional ISO date (YYYY-MM-DD). Defaults to today UTC.
+    - key: apply-update
+      name: Apply approved Jira update
+      function: apply-update-fn
+      actionVerb: UPDATE
+      description: >-
+        Apply a human-approved proposal to Jira: transition status, post ADF
+        comment, or create a new Task for untracked work, and mark approved.
+      inputs:
+        updateId:
+          title: Update ID
+          type: string
+          required: true
+          description: Pending update ID or full KVS key from list-pending-updates.
+        projectKey:
+          title: Project key
+          type: string
+          required: false
+          description: Optional Jira project key override.
+        matchedTicketKey:
+          title: Matched ticket key override
+          type: string
+          required: false
+          description: Optional ticket key override if switched to a candidate.
+        proposedAction:
+          title: Proposed action override
+          type: string
+          required: false
+          description: Optional action override.
+        proposedTitle:
+          title: Proposed title override
+          type: string
+          required: false
+          description: Optional title override when creating a new Task.
+        proposedComment:
+          title: Proposed comment override
+          type: string
+          required: false
+          description: Optional edited comment text from the developer.
+  scheduledTrigger:
+    - key: syncpulse-reminder-check
+      function: reminder-fn
+      interval: hour
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: get-tickets-fn
+      handler: index.getActiveTicketsAction
+    - key: save-update-fn
+      handler: index.saveProposedUpdateAction
+    - key: list-updates-fn
+      handler: index.listPendingUpdatesAction
+    - key: apply-update-fn
+      handler: index.applyUpdateAction
+    - key: reminder-fn
+      handler: index.reminderTrigger
+resources:
+  - key: main
+    path: src/frontend/index.jsx
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - read:jira-user
+    - storage:app
+  external:
+    fetch:
+      backend:
+        - address: hooks.slack.com
+        - address: '*.webhook.office.com'
+        - address: '*.logic.azure.com'
+        - address: '*.api.powerplatform.com'
+app:
+  runtime:
+    name: nodejs26.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/037419aa-50b7-45e1-8c2f-db4d515d01ae
+  rovo:
+    tag: syncpls
+    description: AI-to-Jira daily reconciliation inbox with human approval for Copilot, Cursor, and Claude.
+    keywords:
+      - jira
+      - sync
+      - daily
+      - standup
+      - mcp

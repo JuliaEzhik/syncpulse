@@ -1,0 +1,456 @@
+/**
+ * Jira REST API v3 helpers for SyncPulse.
+ *
+ * All Jira calls prefer `api.asUser()` so Jira's own project and issue
+ * permissions are enforced for the active developer. When an external MCP
+ * client invokes a tool without a stored user consent token, we only fall back
+ * to `api.asApp()` if `asUser()` throws a missing-auth / consent error.
+ */
+import api, { route } from '@forge/api';
+
+const PROJECT_KEY_PATTERN = /^[A-Z][A-Z0-9_]{0,20}$/;
+const ISSUE_KEY_PATTERN = /^[A-Z][A-Z0-9_]{0,20}-\d+$/;
+
+const MAX_DESCRIPTION_LENGTH = 260;
+
+/**
+ * Validates and normalizes a Jira project key to prevent JQL injection.
+ */
+export function sanitizeProjectKey(projectKey) {
+  const normalized = String(projectKey || '').trim().toUpperCase();
+  if (!PROJECT_KEY_PATTERN.test(normalized)) {
+    throw new Error(
+      `Invalid Jira projectKey "${projectKey}". Expected an alphanumeric Jira key such as CORE or DATA.`
+    );
+  }
+  return normalized;
+}
+
+/**
+ * Validates and normalizes a Jira issue key (e.g., CORE-12).
+ */
+export function sanitizeIssueKey(issueKey) {
+  const normalized = String(issueKey || '').trim().toUpperCase();
+  if (!ISSUE_KEY_PATTERN.test(normalized)) {
+    throw new Error(
+      `Invalid Jira issue key "${issueKey}". Expected format like CORE-12.`
+    );
+  }
+  return normalized;
+}
+
+/**
+ * Recursively extracts plain text from Jira Cloud v3 Atlassian Document Format (ADF).
+ */
+export function adfToPlainText(node) {
+  if (!node) return '';
+  if (typeof node === 'string') return node;
+  if (Array.isArray(node)) {
+    return node.map(adfToPlainText).filter(Boolean).join(' ');
+  }
+  if (typeof node === 'object') {
+    if (node.type === 'text' && typeof node.text === 'string') {
+      return node.text;
+    }
+    if (node.type === 'hardBreak') {
+      return '\n';
+    }
+    if (Array.isArray(node.content)) {
+      const joiner = node.type === 'doc' ? '\n' : ' ';
+      return node.content.map(adfToPlainText).filter(Boolean).join(joiner);
+    }
+  }
+  return '';
+}
+
+/**
+ * Trims and normalizes whitespace for concise ticket descriptions returned to AI tools.
+ */
+export function trimText(text, maxLength = MAX_DESCRIPTION_LENGTH) {
+  const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxLength) return cleaned;
+  return `${cleaned.slice(0, maxLength - 3).trim()}...`;
+}
+
+/**
+ * Converts plain text paragraphs into a valid Jira Cloud v3 ADF document.
+ * Optionally appends an italicized footer line for auditability.
+ */
+export function buildAdfDocument(text, footerNote = null) {
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const paragraphs = (lines.length > 0 ? lines : ['Updated via SyncPulse.']).map(
+    (line) => ({
+      type: 'paragraph',
+      content: [{ type: 'text', text: line }],
+    })
+  );
+
+  if (footerNote) {
+    paragraphs.push({
+      type: 'paragraph',
+      content: [
+        {
+          type: 'text',
+          text: footerNote,
+          marks: [{ type: 'em' }],
+        },
+      ],
+    });
+  }
+
+  return {
+    type: 'doc',
+    version: 1,
+    content: paragraphs,
+  };
+}
+
+/**
+ * Executes a Jira REST request preferring `asUser()`, with a narrow fallback to
+ * `asApp()` ONLY when user-context authentication is unavailable (for example,
+ * third-party MCP clients without an interactive consent grant).
+ */
+export async function requestJiraWithAuth(routeUrl, init = {}, { allowAppFallback = false } = {}) {
+  try {
+    const response = await api.asUser().requestJira(routeUrl, init);
+    if (allowAppFallback && response.status === 401) {
+      return await api.asApp().requestJira(routeUrl, init);
+    }
+    return response;
+  } catch (err) {
+    const message = String(err?.message || err?.name || '');
+    const isMissingUserContext =
+      message.includes('NeedsAuthenticationError') ||
+      message.includes('NO_USER_CONTEXT') ||
+      message.includes('asUser') ||
+      message.includes('authorization') ||
+      err?.name === 'NeedsAuthenticationError';
+
+    if (allowAppFallback && isMissingUserContext) {
+      return await api.asApp().requestJira(routeUrl, init);
+    }
+    throw err;
+  }
+}
+
+/**
+ * Runs a single JQL search against the current Jira Cloud enhanced search API
+ * (`POST /rest/api/3/search/jql`). Remember: `/search/jql` returns only issue
+ * IDs unless `fields` is explicitly requested.
+ */
+async function runJqlSearch(jql, { maxResults = 50, allowAppFallback = false } = {}) {
+  const response = await requestJiraWithAuth(
+    route`/rest/api/3/search/jql`,
+    {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        jql,
+        fields: [
+          'summary',
+          'description',
+          'status',
+          'labels',
+          'assignee',
+          'issuetype',
+          'priority',
+        ],
+        maxResults,
+      }),
+    },
+    { allowAppFallback }
+  );
+
+  if (!response.ok) {
+    const bodyText = await response.text();
+    const error = new Error(
+      `Jira JQL search failed (${response.status}): ${bodyText.slice(0, 300)}`
+    );
+    error.status = response.status;
+    throw error;
+  }
+
+  const data = await response.json();
+  return Array.isArray(data?.issues) ? data.issues : [];
+}
+
+/**
+ * Formats raw Jira issue JSON into the lightweight shape expected by MCP tools and UI.
+ */
+function mapJiraIssue(issue) {
+  const fields = issue?.fields || {};
+  return {
+    key: issue.key,
+    id: issue.id,
+    summary: fields.summary || '(Untitled issue)',
+    description: trimText(adfToPlainText(fields.description)),
+    status: fields.status?.name || 'Unknown',
+    statusCategory: fields.status?.statusCategory?.key || 'undefined',
+    labels: Array.isArray(fields.labels) ? fields.labels : [],
+    assignee: fields.assignee?.displayName || 'Unassigned',
+    assigneeAccountId: fields.assignee?.accountId || null,
+    issueType: fields.issuetype?.name || 'Task',
+  };
+}
+
+/**
+ * Fetches active open sprint/backlog tickets for a project.
+ *
+ * Strategy:
+ * 1. First query open sprint tickets (`sprint in openSprints() AND statusCategory != Done`)
+ *    so Scrum boards prioritize active sprint work.
+ * 2. If the project has no open sprint (e.g., Kanban / team-managed without sprints)
+ *    or the sprint JQL returns 0 issues, fall back to all non-Done project issues.
+ */
+export async function fetchActiveTickets(projectKey, { allowAppFallback = false } = {}) {
+  const safeKey = sanitizeProjectKey(projectKey);
+
+  let rawIssues = [];
+  let scope = 'open_sprint';
+
+  try {
+    rawIssues = await runJqlSearch(
+      `project = "${safeKey}" AND sprint in openSprints() AND statusCategory != Done ORDER BY updated DESC`,
+      { maxResults: 50, allowAppFallback }
+    );
+  } catch (_sprintErr) {
+    // Kanban or simplified projects may reject `openSprints()` — fall back cleanly.
+    rawIssues = [];
+  }
+
+  if (rawIssues.length === 0) {
+    scope = 'project_open';
+    rawIssues = await runJqlSearch(
+      `project = "${safeKey}" AND statusCategory != Done ORDER BY updated DESC`,
+      { maxResults: 50, allowAppFallback }
+    );
+  }
+
+  return {
+    projectKey: safeKey,
+    scope,
+    tickets: rawIssues.map(mapJiraIssue),
+  };
+}
+
+/**
+ * Looks up available workflow transitions for an issue and transitions it
+ * toward either a Done status or an In Progress status.
+ */
+export async function transitionIssueStatus(
+  issueKey,
+  targetMode,
+  { allowAppFallback = false } = {}
+) {
+  const safeIssueKey = sanitizeIssueKey(issueKey);
+  const transitionsRes = await requestJiraWithAuth(
+    route`/rest/api/3/issue/${safeIssueKey}/transitions`,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    },
+    { allowAppFallback }
+  );
+
+  if (!transitionsRes.ok) {
+    const bodyText = await transitionsRes.text();
+    throw new Error(
+      `Failed to fetch transitions for ${safeIssueKey} (${transitionsRes.status}): ${bodyText.slice(0, 240)}`
+    );
+  }
+
+  const data = await transitionsRes.json();
+  const transitions = Array.isArray(data?.transitions) ? data.transitions : [];
+
+  let chosen = null;
+  if (targetMode === 'done') {
+    // Prefer Jira's canonical statusCategory key ('done') so localized workflows work.
+    chosen =
+      transitions.find((t) => t?.to?.statusCategory?.key === 'done') ||
+      transitions.find((t) => /done|complete|resolved|closed|готово/i.test(t?.name || '')) ||
+      null;
+  } else if (targetMode === 'in_progress') {
+    chosen =
+      transitions.find((t) => t?.to?.statusCategory?.key === 'indeterminate') ||
+      transitions.find((t) =>
+        /in progress|doing|active|start|в работе/i.test(t?.name || '')
+      ) ||
+      null;
+  }
+
+  if (!chosen) {
+    return {
+      transitioned: false,
+      targetStatus: null,
+      reason: `No matching "${targetMode}" transition found for ${safeIssueKey}.`,
+    };
+  }
+
+  const applyRes = await requestJiraWithAuth(
+    route`/rest/api/3/issue/${safeIssueKey}/transitions`,
+    {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        transition: { id: String(chosen.id) },
+      }),
+    },
+    { allowAppFallback }
+  );
+
+  if (!applyRes.ok) {
+    const bodyText = await applyRes.text();
+    throw new Error(
+      `Failed to transition ${safeIssueKey} to "${chosen.name}" (${applyRes.status}): ${bodyText.slice(0, 240)}`
+    );
+  }
+
+  return {
+    transitioned: true,
+    transitionId: String(chosen.id),
+    targetStatus: chosen?.to?.name || chosen.name,
+  };
+}
+
+/**
+ * Posts a Jira Cloud v3 ADF comment to an existing issue.
+ */
+export async function addIssueComment(
+  issueKey,
+  commentText,
+  footerNote,
+  { allowAppFallback = false } = {}
+) {
+  const safeIssueKey = sanitizeIssueKey(issueKey);
+  const response = await requestJiraWithAuth(
+    route`/rest/api/3/issue/${safeIssueKey}/comment`,
+    {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        body: buildAdfDocument(commentText, footerNote),
+      }),
+    },
+    { allowAppFallback }
+  );
+
+  if (!response.ok) {
+    const bodyText = await response.text();
+    throw new Error(
+      `Failed to comment on ${safeIssueKey} (${response.status}): ${bodyText.slice(0, 240)}`
+    );
+  }
+
+  const created = await response.json();
+  return {
+    commentId: created?.id || null,
+    issueKey: safeIssueKey,
+  };
+}
+
+/**
+ * Resolves a valid non-subtask Task issue type for creating untracked work tickets
+ * so issue creation succeeds even in localized or custom-typed Jira projects.
+ */
+async function resolveTaskIssueType(projectKey, { allowAppFallback = false } = {}) {
+  try {
+    const res = await requestJiraWithAuth(
+      route`/rest/api/3/issue/createmeta/${projectKey}/issuetypes`,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      },
+      { allowAppFallback }
+    );
+
+    if (res.ok) {
+      const data = await res.json();
+      const types = Array.isArray(data?.issueTypes)
+        ? data.issueTypes
+        : Array.isArray(data?.values)
+          ? data.values
+          : [];
+
+      const standardTypes = types.filter((t) => !t.subtask);
+      const preferred =
+        standardTypes.find((t) => /^task$/i.test(t.name || '')) ||
+        standardTypes.find((t) => /task|задача/i.test(t.name || '')) ||
+        standardTypes.find((t) => /story|general|issue|work/i.test(t.name || '')) ||
+        standardTypes[0];
+
+      if (preferred?.id) {
+        return { id: String(preferred.id) };
+      }
+      if (preferred?.name) {
+        return { name: preferred.name };
+      }
+    }
+  } catch (_err) {
+    // Fall back to standard Task name if createmeta is unavailable.
+  }
+  return { name: 'Task' };
+}
+
+/**
+ * Creates a new Jira Task in the project for untracked AI work approved by the developer.
+ */
+export async function createProjectTask(
+  projectKey,
+  { title, description, footerNote, labels = ['syncpulse'] },
+  { allowAppFallback = false } = {}
+) {
+  const safeProjectKey = sanitizeProjectKey(projectKey);
+  const cleanTitle = String(title || '').trim().slice(0, 240);
+  if (!cleanTitle) {
+    throw new Error('A proposedTitle is required to create a new Jira ticket.');
+  }
+
+  const issuetype = await resolveTaskIssueType(safeProjectKey, { allowAppFallback });
+
+  const response = await requestJiraWithAuth(
+    route`/rest/api/3/issue`,
+    {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        fields: {
+          project: { key: safeProjectKey },
+          summary: cleanTitle,
+          issuetype,
+          description: buildAdfDocument(description || cleanTitle, footerNote),
+          labels,
+        },
+      }),
+    },
+    { allowAppFallback }
+  );
+
+  if (!response.ok) {
+    const bodyText = await response.text();
+    throw new Error(
+      `Failed to create Jira task in ${safeProjectKey} (${response.status}): ${bodyText.slice(0, 300)}`
+    );
+  }
+
+  const created = await response.json();
+  return {
+    issueId: created?.id || null,
+    issueKey: created?.key || null,
+  };
+}

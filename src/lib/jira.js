@@ -596,6 +596,8 @@ async function resolveTaskIssueType(projectKey, { allowAppFallback = false } = {
   return { name: 'Task' };
 }
 
+export const JIRA_SUMMARY_MAX_LENGTH = 255;
+
 /**
  * Creates a new Jira Task in the project for untracked AI work approved by the developer.
  */
@@ -605,7 +607,11 @@ export async function createProjectTask(
   { allowAppFallback = false } = {}
 ) {
   const safeProjectKey = sanitizeProjectKey(projectKey);
-  const cleanTitle = String(title || '').trim().slice(0, 240);
+  const normalizedTitle = String(title || '').replace(/\s+/g, ' ').trim();
+  const cleanTitle =
+    normalizedTitle.length > JIRA_SUMMARY_MAX_LENGTH
+      ? normalizedTitle.slice(0, JIRA_SUMMARY_MAX_LENGTH).trim()
+      : normalizedTitle;
   if (!cleanTitle) {
     throw new Error('A proposedTitle is required to create a new Jira ticket.');
   }

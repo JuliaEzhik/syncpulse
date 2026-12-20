@@ -1121,6 +1121,73 @@ const App = () => {
         </Inline>
 
         {/* ================================================================
+            TODAY-ONLY STATISTICS STRIP
+           ================================================================ */}
+        <Stack space="space.100">
+          <Inline spread="space-between" alignBlock="center" shouldWrap>
+            <Inline space="space.100" alignBlock="center">
+              <Text size="small" weight="semibold" color="color.text.subtle">
+                Today’s statistics
+              </Text>
+              <Code>{inbox?.date || 'today'}</Code>
+            </Inline>
+            <Text size="small" color="color.text.subtle">
+              Shows activity for today only (resets daily)
+            </Text>
+          </Inline>
+
+          <Inline space="space.150" shouldWrap>
+            <Box xcss={metricTileStyles}>
+              <Stack space="space.050">
+                <Text size="small" color="color.text.subtle" weight="semibold">
+                  Pending today
+                </Text>
+                <Inline space="space.100" alignBlock="center">
+                  <Heading as="h2" size="medium">
+                    {String(pendingItems.length)}
+                  </Heading>
+                  <Lozenge appearance={pendingItems.length > 0 ? 'inprogress' : 'success'}>
+                    {pendingItems.length > 0 ? 'Needs review' : 'Clear'}
+                  </Lozenge>
+                </Inline>
+              </Stack>
+            </Box>
+
+            <Box xcss={metricTileStyles}>
+              <Stack space="space.050">
+                <Text size="small" color="color.text.subtle" weight="semibold">
+                  Approved today
+                </Text>
+                <Inline space="space.100" alignBlock="center">
+                  <Heading as="h2" size="medium">
+                    {String(approvedToday)}
+                  </Heading>
+                  <Text size="small" color="color.text.subtle">
+                    synced to Jira
+                  </Text>
+                </Inline>
+              </Stack>
+            </Box>
+
+            <Box xcss={metricTileStyles}>
+              <Stack space="space.050">
+                <Text size="small" color="color.text.subtle" weight="semibold">
+                  Dismissed today
+                </Text>
+                <Inline space="space.100" alignBlock="center">
+                  <Heading as="h2" size="medium">
+                    {String(dismissedToday)}
+                  </Heading>
+                  <Text size="small" color="color.text.subtle">
+                    skipped
+                  </Text>
+                </Inline>
+              </Stack>
+            </Box>
+          </Inline>
+        </Stack>
+
+        {/* ================================================================
             CONTEXTUAL BANNERS
            ================================================================ */}
         {reminderBanner && (
@@ -1169,76 +1236,11 @@ const App = () => {
           </TabList>
 
           {/* --------------------------------------------------------------
-              TAB 0: REVIEW INBOX (TODAY'S STATS + UNIFORM SCANNABLE CARDS)
+              TAB 0: REVIEW INBOX (UNIFORM SCANNABLE CARDS)
              -------------------------------------------------------------- */}
           <TabPanel>
             <Box xcss={tabContentStyles}>
               <Stack space="space.200">
-                {/* Today-only statistics strip */}
-                <Stack space="space.100">
-                  <Inline spread="space-between" alignBlock="center" shouldWrap>
-                    <Inline space="space.100" alignBlock="center">
-                      <Text size="small" weight="semibold" color="color.text.subtle">
-                        Today’s statistics
-                      </Text>
-                      <Code>{inbox?.date || 'today'}</Code>
-                    </Inline>
-                    <Text size="small" color="color.text.subtle">
-                      Shows activity for today only (resets daily)
-                    </Text>
-                  </Inline>
-
-                  <Inline space="space.150" shouldWrap>
-                    <Box xcss={metricTileStyles}>
-                      <Stack space="space.050">
-                        <Text size="small" color="color.text.subtle" weight="semibold">
-                          Pending today
-                        </Text>
-                        <Inline space="space.100" alignBlock="center">
-                          <Heading as="h2" size="medium">
-                            {String(pendingItems.length)}
-                          </Heading>
-                          <Lozenge appearance={pendingItems.length > 0 ? 'inprogress' : 'success'}>
-                            {pendingItems.length > 0 ? 'Needs review' : 'Clear'}
-                          </Lozenge>
-                        </Inline>
-                      </Stack>
-                    </Box>
-
-                    <Box xcss={metricTileStyles}>
-                      <Stack space="space.050">
-                        <Text size="small" color="color.text.subtle" weight="semibold">
-                          Approved today
-                        </Text>
-                        <Inline space="space.100" alignBlock="center">
-                          <Heading as="h2" size="medium">
-                            {String(approvedToday)}
-                          </Heading>
-                          <Text size="small" color="color.text.subtle">
-                            synced to Jira
-                          </Text>
-                        </Inline>
-                      </Stack>
-                    </Box>
-
-                    <Box xcss={metricTileStyles}>
-                      <Stack space="space.050">
-                        <Text size="small" color="color.text.subtle" weight="semibold">
-                          Dismissed today
-                        </Text>
-                        <Inline space="space.100" alignBlock="center">
-                          <Heading as="h2" size="medium">
-                            {String(dismissedToday)}
-                          </Heading>
-                          <Text size="small" color="color.text.subtle">
-                            skipped
-                          </Text>
-                        </Inline>
-                      </Stack>
-                    </Box>
-                  </Inline>
-                </Stack>
-
                 {pendingItems.length > 0 && (
                   <Inline spread="space-between" alignBlock="center" shouldWrap>
                     <Text color="color.text.subtle">

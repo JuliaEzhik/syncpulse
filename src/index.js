@@ -335,21 +335,37 @@ async function buildPendingAndQuietState(
       };
     });
 
-  // Any ticket touched today (pending OR already approved) is NOT quiet
-  const activeTouchedKeys = new Set();
+  // Categorize open (not Done) tickets by whether they have AI activity today
+  const pendingTouchedKeys = new Set();
+  const approvedTouchedKeys = new Set();
   for (const item of allUpdatesToday) {
     if (item.status === 'dismissed') continue;
-    if (item.matchedTicketKey) {
-      activeTouchedKeys.add(item.matchedTicketKey.toUpperCase());
-    }
+    const keys = [];
+    if (item.matchedTicketKey) keys.push(item.matchedTicketKey.toUpperCase());
     if (item.appliedResult?.issueKey) {
-      activeTouchedKeys.add(String(item.appliedResult.issueKey).toUpperCase());
+      keys.push(String(item.appliedResult.issueKey).toUpperCase());
+    }
+    for (const k of keys) {
+      if (item.status === 'pending') pendingTouchedKeys.add(k);
+      if (item.status === 'approved') approvedTouchedKeys.add(k);
     }
   }
 
-  const quietTickets = activeTickets.filter(
-    (ticket) => !activeTouchedKeys.has(ticket.key.toUpperCase())
-  );
+  const quietTickets = [];
+  const openActiveToday = [];
+  for (const ticket of activeTickets) {
+    const upperKey = ticket.key.toUpperCase();
+    const isPendingToday = pendingTouchedKeys.has(upperKey);
+    const isApprovedToday = approvedTouchedKeys.has(upperKey);
+    if (!isPendingToday && !isApprovedToday) {
+      quietTickets.push({ ...ticket, todayActivity: 'none' });
+    } else {
+      openActiveToday.push({
+        ...ticket,
+        todayActivity: isPendingToday ? 'pending' : 'logged',
+      });
+    }
+  }
 
   const approvedToday = allUpdatesToday.filter((u) => u.status === 'approved').length;
   const dismissedToday = allUpdatesToday.filter((u) => u.status === 'dismissed').length;
@@ -364,12 +380,14 @@ async function buildPendingAndQuietState(
       : {}),
     pending,
     quietTickets,
+    openActiveToday,
     activeTickets,
     counts: {
       pending: pending.length,
       approvedToday,
       dismissedToday,
       quiet: quietTickets.length,
+      openActiveToday: openActiveToday.length,
       activeTotal: activeTickets.length,
     },
   };

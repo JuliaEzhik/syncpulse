@@ -726,6 +726,8 @@ const App = () => {
 
   const pendingItems = inbox?.pending || [];
   const quietTickets = inbox?.quietTickets || [];
+  const openActiveToday = inbox?.openActiveToday || [];
+  const totalOpenTickets = quietTickets.length + openActiveToday.length;
   const activeTicketMap = new Map((inbox?.activeTickets || []).map((t) => [t.key, t]));
   const reminderBanner = inbox?.reminderBanner || null;
   const approvedToday = inbox?.counts?.approvedToday || 0;
@@ -1162,7 +1164,7 @@ const App = () => {
         >
           <TabList>
             <Tab>{`Review Inbox (${pendingItems.length})`}</Tab>
-            <Tab>{`Quiet Tickets (${quietTickets.length})`}</Tab>
+            <Tab>{`Open Tickets (${totalOpenTickets})`}</Tab>
             <Tab>Setup & Settings</Tab>
           </TabList>
 
@@ -1442,104 +1444,246 @@ const App = () => {
           </TabPanel>
 
           {/* --------------------------------------------------------------
-              TAB 1: QUIET TICKETS
+              TAB 1: OPEN TICKETS (QUIET TODAY + STILL IN PROGRESS TODAY)
              -------------------------------------------------------------- */}
           <TabPanel>
             <Box xcss={tabContentStyles}>
-              <Stack space="space.200">
+              <Stack space="space.250">
                 <Text color="color.text.subtle">
                   {inbox?.ticketScope === 'open_sprint'
-                    ? 'Active sprint tickets with zero AI activity logged today. Update status or post a quick note in one click.'
-                    : 'Open project tickets with zero AI activity logged today. Update status or post a quick note in one click.'}
+                    ? 'All active sprint tickets not yet Done. Tickets still in progress stay here and continue matching new AI work until marked Done.'
+                    : 'All open project tickets not yet Done. Tickets still in progress stay here and continue matching new AI work until marked Done.'}
                 </Text>
 
-                {quietTickets.length === 0 ? (
+                {totalOpenTickets === 0 ? (
                   <Box xcss={sunkenContainerStyles}>
                     <EmptyState
-                      header="No quiet tickets today"
-                      description={`Every open ticket in ${projectKey} already has activity logged today.`}
+                      header="No open tickets right now"
+                      description={`There are no open tickets left in ${projectKey}.`}
                     />
                   </Box>
                 ) : (
-                  <Stack space="space.100">
-                    {quietTickets.slice(0, 15).map((ticket) => {
-                      const isBusy = Boolean(quietBusyKeys[ticket.key]);
-                      const isNoteOpen = openNoteKey === ticket.key;
+                  <Stack space="space.250">
+                    {/* Section 1: Open tickets with NO AI activity logged today */}
+                    <Stack space="space.100">
+                      <Inline space="space.100" alignBlock="center">
+                        <Heading as="h2" size="small">
+                          {`No AI activity today (${quietTickets.length})`}
+                        </Heading>
+                        <Text size="small" color="color.text.subtle">
+                          Not mentioned in any AI session today
+                        </Text>
+                      </Inline>
 
-                      return (
-                        <Box key={ticket.key} xcss={quietRowStyles}>
-                          <Stack space="space.100">
-                            <Inline spread="space-between" alignBlock="center" shouldWrap>
-                              <Inline space="space.100" alignBlock="center" shouldWrap>
-                                <Code>{ticket.key}</Code>
-                                <Text weight="semibold">{ticket.summary}</Text>
-                                <Lozenge appearance="neutral">{ticket.status}</Lozenge>
-                                <Text size="small" color="color.text.subtle">
-                                  {ticket.assignee}
-                                </Text>
-                              </Inline>
-
-                              <ButtonGroup label={`Quick actions for ${ticket.key}`}>
-                                <LoadingButton
-                                  appearance="subtle"
-                                  spacing="compact"
-                                  isLoading={isBusy}
-                                  onClick={() => handleQuietQuickAction(ticket.key, 'in_progress')}
-                                >
-                                  In Progress
-                                </LoadingButton>
-                                <LoadingButton
-                                  appearance="subtle"
-                                  spacing="compact"
-                                  isLoading={isBusy}
-                                  onClick={() => handleQuietQuickAction(ticket.key, 'done')}
-                                >
-                                  Mark Done
-                                </LoadingButton>
-                                <Button
-                                  appearance="default"
-                                  spacing="compact"
-                                  isDisabled={isBusy}
-                                  onClick={() => {
-                                    if (isNoteOpen) {
-                                      setOpenNoteKey(null);
-                                      setQuietNoteText('');
-                                    } else {
-                                      setOpenNoteKey(ticket.key);
-                                      setQuietNoteText('');
-                                    }
-                                  }}
-                                >
-                                  {isNoteOpen ? 'Cancel' : 'Add note'}
-                                </Button>
-                              </ButtonGroup>
-                            </Inline>
-
-                            {isNoteOpen && (
-                              <Inline space="space.100" alignBlock="center">
-                                <Textfield
-                                  id={`quiet-note-${ticket.key}`}
-                                  placeholder={`Quick update note for ${ticket.key}...`}
-                                  value={quietNoteText}
-                                  onChange={(e) => setQuietNoteText(e.target.value)}
-                                />
-                                <LoadingButton
-                                  appearance="primary"
-                                  spacing="compact"
-                                  isDisabled={!quietNoteText.trim()}
-                                  isLoading={isBusy}
-                                  onClick={() =>
-                                    handleQuietQuickAction(ticket.key, 'note', quietNoteText)
-                                  }
-                                >
-                                  Post note
-                                </LoadingButton>
-                              </Inline>
-                            )}
-                          </Stack>
+                      {quietTickets.length === 0 ? (
+                        <Box xcss={modalMetaBarStyles}>
+                          <Text size="small" color="color.text.subtle">
+                            Every open ticket already has activity logged today.
+                          </Text>
                         </Box>
-                      );
-                    })}
+                      ) : (
+                        <Stack space="space.100">
+                          {quietTickets.slice(0, 15).map((ticket) => {
+                            const isBusy = Boolean(quietBusyKeys[ticket.key]);
+                            const isNoteOpen = openNoteKey === ticket.key;
+                            const isInProgress = ticket.statusCategory === 'indeterminate';
+
+                            return (
+                              <Box key={ticket.key} xcss={quietRowStyles}>
+                                <Stack space="space.100">
+                                  <Inline spread="space-between" alignBlock="center" shouldWrap>
+                                    <Inline space="space.100" alignBlock="center" shouldWrap>
+                                      <Code>{ticket.key}</Code>
+                                      <Text weight="semibold">{ticket.summary}</Text>
+                                      <Lozenge appearance={isInProgress ? 'inprogress' : 'neutral'}>
+                                        {ticket.status}
+                                      </Lozenge>
+                                      <Text size="small" color="color.text.subtle">
+                                        {ticket.assignee}
+                                      </Text>
+                                    </Inline>
+
+                                    <ButtonGroup label={`Quick actions for ${ticket.key}`}>
+                                      {!isInProgress && (
+                                        <LoadingButton
+                                          appearance="subtle"
+                                          spacing="compact"
+                                          isLoading={isBusy}
+                                          onClick={() =>
+                                            handleQuietQuickAction(ticket.key, 'in_progress')
+                                          }
+                                        >
+                                          In Progress
+                                        </LoadingButton>
+                                      )}
+                                      <LoadingButton
+                                        appearance="subtle"
+                                        spacing="compact"
+                                        isLoading={isBusy}
+                                        onClick={() => handleQuietQuickAction(ticket.key, 'done')}
+                                      >
+                                        Mark Done
+                                      </LoadingButton>
+                                      <Button
+                                        appearance="default"
+                                        spacing="compact"
+                                        isDisabled={isBusy}
+                                        onClick={() => {
+                                          if (isNoteOpen) {
+                                            setOpenNoteKey(null);
+                                            setQuietNoteText('');
+                                          } else {
+                                            setOpenNoteKey(ticket.key);
+                                            setQuietNoteText('');
+                                          }
+                                        }}
+                                      >
+                                        {isNoteOpen ? 'Cancel' : 'Add note'}
+                                      </Button>
+                                    </ButtonGroup>
+                                  </Inline>
+
+                                  {isNoteOpen && (
+                                    <Inline space="space.100" alignBlock="center">
+                                      <Textfield
+                                        id={`quiet-note-${ticket.key}`}
+                                        placeholder={`Quick update note for ${ticket.key}...`}
+                                        value={quietNoteText}
+                                        onChange={(e) => setQuietNoteText(e.target.value)}
+                                      />
+                                      <LoadingButton
+                                        appearance="primary"
+                                        spacing="compact"
+                                        isDisabled={!quietNoteText.trim()}
+                                        isLoading={isBusy}
+                                        onClick={() =>
+                                          handleQuietQuickAction(ticket.key, 'note', quietNoteText)
+                                        }
+                                      >
+                                        Post note
+                                      </LoadingButton>
+                                    </Inline>
+                                  )}
+                                </Stack>
+                              </Box>
+                            );
+                          })}
+                        </Stack>
+                      )}
+                    </Stack>
+
+                    {/* Section 2: Still open / in progress tickets updated today */}
+                    {openActiveToday.length > 0 && (
+                      <Stack space="space.100">
+                        <Inline space="space.100" alignBlock="center">
+                          <Heading as="h2" size="small">
+                            {`Still open — updated today (${openActiveToday.length})`}
+                          </Heading>
+                          <Text size="small" color="color.text.subtle">
+                            Still active for follow-up AI syncs until marked Done
+                          </Text>
+                        </Inline>
+
+                        <Stack space="space.100">
+                          {openActiveToday.slice(0, 15).map((ticket) => {
+                            const isBusy = Boolean(quietBusyKeys[ticket.key]);
+                            const isNoteOpen = openNoteKey === ticket.key;
+                            const isInProgress = ticket.statusCategory === 'indeterminate';
+
+                            return (
+                              <Box key={ticket.key} xcss={quietRowStyles}>
+                                <Stack space="space.100">
+                                  <Inline spread="space-between" alignBlock="center" shouldWrap>
+                                    <Inline space="space.100" alignBlock="center" shouldWrap>
+                                      <Code>{ticket.key}</Code>
+                                      <Text weight="semibold">{ticket.summary}</Text>
+                                      <Lozenge appearance={isInProgress ? 'inprogress' : 'neutral'}>
+                                        {ticket.status}
+                                      </Lozenge>
+                                      <Lozenge
+                                        appearance={
+                                          ticket.todayActivity === 'pending'
+                                            ? 'warning'
+                                            : 'success'
+                                        }
+                                      >
+                                        {ticket.todayActivity === 'pending'
+                                          ? 'Pending in inbox'
+                                          : 'Logged today'}
+                                      </Lozenge>
+                                      <Text size="small" color="color.text.subtle">
+                                        {ticket.assignee}
+                                      </Text>
+                                    </Inline>
+
+                                    <ButtonGroup label={`Quick actions for ${ticket.key}`}>
+                                      {!isInProgress && (
+                                        <LoadingButton
+                                          appearance="subtle"
+                                          spacing="compact"
+                                          isLoading={isBusy}
+                                          onClick={() =>
+                                            handleQuietQuickAction(ticket.key, 'in_progress')
+                                          }
+                                        >
+                                          In Progress
+                                        </LoadingButton>
+                                      )}
+                                      <LoadingButton
+                                        appearance="subtle"
+                                        spacing="compact"
+                                        isLoading={isBusy}
+                                        onClick={() => handleQuietQuickAction(ticket.key, 'done')}
+                                      >
+                                        Mark Done
+                                      </LoadingButton>
+                                      <Button
+                                        appearance="default"
+                                        spacing="compact"
+                                        isDisabled={isBusy}
+                                        onClick={() => {
+                                          if (isNoteOpen) {
+                                            setOpenNoteKey(null);
+                                            setQuietNoteText('');
+                                          } else {
+                                            setOpenNoteKey(ticket.key);
+                                            setQuietNoteText('');
+                                          }
+                                        }}
+                                      >
+                                        {isNoteOpen ? 'Cancel' : 'Add note'}
+                                      </Button>
+                                    </ButtonGroup>
+                                  </Inline>
+
+                                  {isNoteOpen && (
+                                    <Inline space="space.100" alignBlock="center">
+                                      <Textfield
+                                        id={`active-note-${ticket.key}`}
+                                        placeholder={`Follow-up note for ${ticket.key}...`}
+                                        value={quietNoteText}
+                                        onChange={(e) => setQuietNoteText(e.target.value)}
+                                      />
+                                      <LoadingButton
+                                        appearance="primary"
+                                        spacing="compact"
+                                        isDisabled={!quietNoteText.trim()}
+                                        isLoading={isBusy}
+                                        onClick={() =>
+                                          handleQuietQuickAction(ticket.key, 'note', quietNoteText)
+                                        }
+                                      >
+                                        Post note
+                                      </LoadingButton>
+                                    </Inline>
+                                  )}
+                                </Stack>
+                              </Box>
+                            );
+                          })}
+                        </Stack>
+                      </Stack>
+                    )}
                   </Stack>
                 )}
               </Stack>

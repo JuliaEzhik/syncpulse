@@ -31,15 +31,19 @@ const DOMAIN_TOOLS_REGEX =
 
 // Explicit completion signals required before proposing `transition_done`
 const COMPLETION_REGEX =
-  /\b(fixed|merged|deployed|shipped|finished|completed|resolved|tests?\s+pass(ed|ing)?|all\s+[\w\s-]{0,20}tests?\s+pass(ed|ing)?|pr\s*#?\d+\s*merged|verified|rolled\s+out)\b/i;
+  /\b(fixed|merged|deployed|shipped|finished|completed|resolved|released|launched|live\s+in\s+prod(uction)?|pushed\s+to\s+prod(uction)?|tests?\s+pass(ed|ing)?|all\s+[\w\s-]{0,20}tests?\s+pass(ed|ing)?|pr\s*#?\d+\s*merged|verified|rolled\s+out)\b/i;
 
 // Exploration / question signals — NEVER allow `transition_done`
 const EXPLORATION_REGEX =
   /\b(explor(e|ed|ing)|research(ed|ing)?|asked|how\s+to|brainstorm(ed|ing)?|consider(ed|ing)?|compar(e|ed|ing)|question(s)?|wondering|should\s+we|thinking\s+about|evaluating|pros\s+and\s+cons|trade-?offs?|ideas?\s+for)\b/i;
 
-// Ongoing active work signals — propose `keep_in_progress`, NEVER `transition_done`
-const ONGOING_WORK_REGEX =
-  /\b(debugging|investigating|started|working\s+on|implementing|building|refactoring|drafting|in\s+progress|wip|partially|halfway|continuing|next\s+step|still\s+need|triag(ed|ing))\b/i;
+// Strong ongoing signals that block `transition_done` even if a completion word appears nearby
+const STRONG_ONGOING_WORK_REGEX =
+  /\b(debugging|investigating|started|working\s+on|in\s+progress|wip|partially|halfway|continuing|next\s+step|still\s+need|triag(ed|ing))\b/i;
+
+// Activity verbs that indicate ongoing work when no explicit completion/deploy signal is present
+const SOFT_ONGOING_WORK_REGEX =
+  /\b(implementing|building|refactoring|drafting)\b/i;
 
 // Negation / incomplete guards override incidental completion terms
 const EXPLICITLY_INCOMPLETE_REGEX =
@@ -150,15 +154,16 @@ export function classifyProposedAction(text, hasMatchedTicket) {
   const snippet = String(text || '').trim();
   const hasCompletion = COMPLETION_REGEX.test(snippet);
   const hasExploration = EXPLORATION_REGEX.test(snippet) || /\?\s*$/.test(snippet);
-  const hasOngoing = ONGOING_WORK_REGEX.test(snippet);
+  const hasStrongOngoing = STRONG_ONGOING_WORK_REGEX.test(snippet);
+  const hasSoftOngoing = SOFT_ONGOING_WORK_REGEX.test(snippet);
   const isIncomplete = EXPLICITLY_INCOMPLETE_REGEX.test(snippet);
 
-  // Strict Done guardrail: never Done if incomplete, exploratory/question, or still ongoing
-  if (hasCompletion && !isIncomplete && !hasExploration && !hasOngoing) {
+  // Strict Done guardrail: never Done if incomplete, exploratory/question, or clearly still ongoing
+  if (hasCompletion && !isIncomplete && !hasExploration && !hasStrongOngoing) {
     return 'transition_done';
   }
 
-  if (hasOngoing) {
+  if (hasStrongOngoing || hasSoftOngoing) {
     return 'keep_in_progress';
   }
 
@@ -208,9 +213,12 @@ export function matchChunkToTickets(
 
   if (mentionedKeys.length > 0) {
     const primaryKey = mentionedKeys[0];
+    const primaryTicket = ticketByKey.get(primaryKey);
+    const resolvedProjectKey =
+      primaryTicket?.projectKey || primaryKey.split('-')[0] || projectKey;
     const proposedAction = classifyProposedAction(chunk, true);
     return {
-      projectKey,
+      projectKey: resolvedProjectKey,
       sourceTool,
       matchedTicketKey: primaryKey,
       candidateTickets: mentionedKeys.slice(1, 3),
@@ -314,9 +322,11 @@ export function matchChunkToTickets(
     confidence === 'high' ? [] : scored.slice(1, 3).map((s) => s.ticket.key);
 
   const proposedAction = classifyProposedAction(chunk, true);
+  const resolvedProjectKey =
+    best.ticket.projectKey || best.ticket.key.split('-')[0] || projectKey;
 
   return {
-    projectKey,
+    projectKey: resolvedProjectKey,
     sourceTool,
     matchedTicketKey: best.ticket.key,
     candidateTickets: candidates,

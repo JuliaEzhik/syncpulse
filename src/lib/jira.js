@@ -27,6 +27,19 @@ export function sanitizeProjectKey(projectKey) {
 }
 
 /**
+ * Validates and normalizes an optional Jira project key.
+ * Returns `null` when omitted or set to a wildcard sentinel ("ALL", "AUTO", "*").
+ */
+export function normalizeOptionalProjectKey(projectKey) {
+  if (projectKey === null || projectKey === undefined) return null;
+  const trimmed = String(projectKey).trim().toUpperCase();
+  if (!trimmed || trimmed === 'ALL' || trimmed === 'AUTO' || trimmed === '*') {
+    return null;
+  }
+  return sanitizeProjectKey(trimmed);
+}
+
+/**
  * Validates and normalizes a Jira issue key (e.g., CORE-12).
  */
 export function sanitizeIssueKey(issueKey) {
@@ -161,6 +174,7 @@ async function runJqlSearch(jql, { maxResults = 50, allowAppFallback = false } =
           'assignee',
           'issuetype',
           'priority',
+          'project',
         ],
         maxResults,
       }),
@@ -182,13 +196,49 @@ async function runJqlSearch(jql, { maxResults = 50, allowAppFallback = false } =
 }
 
 /**
+ * Lists Jira projects accessible to the caller via `GET /rest/api/3/project/search`
+ * (covered by `read:jira-work`). Used for auto-discovery when an AI client omits
+ * or guesses a projectKey.
+ */
+export async function fetchAccessibleProjects({ allowAppFallback = false } = {}) {
+  try {
+    const response = await requestJiraWithAuth(
+      route`/rest/api/3/project/search?maxResults=50`,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      },
+      { allowAppFallback }
+    );
+    if (!response.ok) return [];
+    const data = await response.json();
+    const values = Array.isArray(data?.values) ? data.values : [];
+    return values
+      .filter((p) => p?.key)
+      .map((p) => ({
+        key: String(p.key).toUpperCase(),
+        name: p.name || p.key,
+      }));
+  } catch (_err) {
+    return [];
+  }
+}
+
+/**
  * Formats raw Jira issue JSON into the lightweight shape expected by MCP tools and UI.
  */
 function mapJiraIssue(issue) {
   const fields = issue?.fields || {};
+  const inferredProjectKey =
+    fields.project?.key ||
+    (typeof issue?.key === 'string' && issue.key.includes('-')
+      ? issue.key.split('-')[0]
+      : null);
+
   return {
     key: issue.key,
     id: issue.id,
+    projectKey: inferredProjectKey ? String(inferredProjectKey).toUpperCase() : null,
     summary: fields.summary || '(Untitled issue)',
     description: trimText(adfToPlainText(fields.description)),
     status: fields.status?.name || 'Unknown',
@@ -201,17 +251,45 @@ function mapJiraIssue(issue) {
 }
 
 /**
- * Fetches active open sprint/backlog tickets for a project.
+ * Fetches active open sprint/backlog tickets for a project, OR across all
+ * accessible Jira projects when `projectKey` is omitted (or nonexistent when
+ * `fallbackToAllProjects: true` for external AI/MCP clients).
  *
  * Strategy:
- * 1. First query open sprint tickets (`sprint in openSprints() AND statusCategory != Done`)
- *    so Scrum boards prioritize active sprint work.
- * 2. If the project has no open sprint (e.g., Kanban / team-managed without sprints)
- *    or the sprint JQL returns 0 issues, fall back to all non-Done project issues.
+ * 1. If `projectKey` is omitted, query `statusCategory != Done ORDER BY updated DESC`
+ *    across all accessible projects and return `availableProjects` too.
+ * 2. If `projectKey` is provided, query open sprint tickets first, then all
+ *    non-Done issues in that project.
+ * 3. When `fallbackToAllProjects` is true and a provided `projectKey` does not
+ *    exist on the site (e.g., an AI guessed "SG" instead of "DP"), automatically
+ *    fall back to searching across all accessible projects and return a note +
+ *    `availableProjects` so the AI never hits a dead end.
  */
-export async function fetchActiveTickets(projectKey, { allowAppFallback = false } = {}) {
-  const safeKey = sanitizeProjectKey(projectKey);
+export async function fetchActiveTickets(
+  projectKey,
+  { allowAppFallback = false, fallbackToAllProjects = false } = {}
+) {
+  const safeKey = normalizeOptionalProjectKey(projectKey);
 
+  // Case 1: No projectKey provided -> cross-project discovery
+  if (!safeKey) {
+    const [rawIssues, availableProjects] = await Promise.all([
+      runJqlSearch('statusCategory != Done ORDER BY updated DESC', {
+        maxResults: 50,
+        allowAppFallback,
+      }),
+      fetchAccessibleProjects({ allowAppFallback }),
+    ]);
+
+    return {
+      projectKey: null,
+      scope: 'all_projects',
+      tickets: rawIssues.map(mapJiraIssue),
+      availableProjects,
+    };
+  }
+
+  // Case 2: Specific projectKey provided
   let rawIssues = [];
   let scope = 'open_sprint';
 
@@ -227,10 +305,50 @@ export async function fetchActiveTickets(projectKey, { allowAppFallback = false 
 
   if (rawIssues.length === 0) {
     scope = 'project_open';
-    rawIssues = await runJqlSearch(
-      `project = "${safeKey}" AND statusCategory != Done ORDER BY updated DESC`,
-      { maxResults: 50, allowAppFallback }
-    );
+    try {
+      rawIssues = await runJqlSearch(
+        `project = "${safeKey}" AND statusCategory != Done ORDER BY updated DESC`,
+        { maxResults: 50, allowAppFallback }
+      );
+    } catch (projectErr) {
+      if (!fallbackToAllProjects) {
+        throw projectErr;
+      }
+      rawIssues = [];
+    }
+  }
+
+  // Case 3: MCP fallback when an AI guessed a nonexistent project key (e.g., "SG" or "SVANGO")
+  if (rawIssues.length === 0 && fallbackToAllProjects) {
+    const availableProjects = await fetchAccessibleProjects({ allowAppFallback });
+    const projectExists = availableProjects.some((p) => p.key === safeKey);
+
+    if (!projectExists) {
+      const allIssues = await runJqlSearch('statusCategory != Done ORDER BY updated DESC', {
+        maxResults: 50,
+        allowAppFallback,
+      });
+      const projectListPreview = availableProjects
+        .slice(0, 10)
+        .map((p) => `${p.key} (${p.name})`)
+        .join(', ');
+
+      return {
+        projectKey: null,
+        requestedProjectKey: safeKey,
+        scope: 'all_projects_fallback',
+        tickets: allIssues.map(mapJiraIssue),
+        availableProjects,
+        note: `Project "${safeKey}" was not found on this Jira site. Showing open tickets across all accessible projects instead.${projectListPreview ? ` Available projects include: ${projectListPreview}.` : ''}`,
+      };
+    }
+
+    return {
+      projectKey: safeKey,
+      scope,
+      tickets: [],
+      availableProjects,
+    };
   }
 
   return {

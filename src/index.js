@@ -19,6 +19,7 @@ import {
   addIssueComment,
   createProjectTask,
   fetchActiveTickets,
+  normalizeOptionalProjectKey,
   sanitizeIssueKey,
   sanitizeProjectKey,
   transitionIssueStatus,
@@ -62,10 +63,12 @@ const SOURCE_LABELS = {
  * summary for the AI assistant or UI.
  */
 async function syncWorkSession(
-  { projectKey, workSummary, sourceTool = 'other', date = null },
-  { allowAppFallback = false } = {}
+  { projectKey = null, workSummary, sourceTool = 'other', date = null },
+  { allowAppFallback = false, autoDetectProject = false } = {}
 ) {
-  const safeProject = sanitizeProjectKey(projectKey);
+  const requestedProject = autoDetectProject
+    ? normalizeOptionalProjectKey(projectKey)
+    : sanitizeProjectKey(projectKey);
   const rawSummary = String(workSummary || '').trim();
   if (!rawSummary) {
     throw new Error('workSummary is required (plain text or bullet points of today\'s work).');
@@ -78,19 +81,50 @@ async function syncWorkSession(
     : 'other';
 
   const dateKey = getDateKey(date);
-  const { tickets } = await fetchActiveTickets(safeProject, { allowAppFallback });
+  const ticketsResult = await fetchActiveTickets(requestedProject, {
+    allowAppFallback,
+    fallbackToAllProjects: autoDetectProject,
+  });
+
   const proposals = parseChatSummaryToProposals(
     rawSummary,
-    tickets,
+    ticketsResult.tickets,
     normalizedSource,
-    safeProject
+    ticketsResult.projectKey || ''
   );
+
+  // Determine a safe fallback projectKey for untracked work items when projectKey was omitted/guessed
+  const matchedProjectFromBatch =
+    proposals.find((p) => p.projectKey)?.projectKey || null;
+  const fallbackProjectKey =
+    ticketsResult.projectKey ||
+    matchedProjectFromBatch ||
+    ticketsResult.tickets[0]?.projectKey ||
+    ticketsResult.availableProjects?.[0]?.key ||
+    null;
+
+  if (!fallbackProjectKey && proposals.some((p) => !p.projectKey)) {
+    throw new Error(
+      'Could not determine a Jira projectKey automatically. Please pass an existing Jira projectKey.'
+    );
+  }
 
   const created = [];
   for (const proposal of proposals) {
-    const saved = await saveProposedUpdateRecord({ ...proposal, date: dateKey });
+    const resolvedProject = proposal.projectKey || fallbackProjectKey;
+    const saved = await saveProposedUpdateRecord({
+      ...proposal,
+      projectKey: resolvedProject,
+      date: dateKey,
+    });
     created.push(saved);
   }
+
+  const projectKeys = Array.from(
+    new Set(created.map((p) => p.projectKey).filter(Boolean))
+  );
+  const primaryProjectKey =
+    projectKeys[0] || ticketsResult.projectKey || fallbackProjectKey;
 
   const matchedKeys = Array.from(
     new Set(created.map((p) => p.matchedTicketKey).filter(Boolean))
@@ -103,16 +137,23 @@ async function syncWorkSession(
       : 'no existing tickets matched';
   const untrackedSummary =
     untrackedCount > 0 ? `, ${untrackedCount} untracked (create ticket)` : '';
+  const projectsLabel = projectKeys.join(', ') || primaryProjectKey;
 
   return {
     ok: true,
-    projectKey: safeProject,
+    projectKey: primaryProjectKey,
+    projectKeys,
     date: dateKey,
+    ticketScope: ticketsResult.scope,
     queuedCount: created.length,
     matchedKeys,
     untrackedCount,
     proposals: created,
-    message: `Queued ${created.length} proposed update(s) in SyncPulse Daily Sync for ${safeProject} (${matchedSummary}${untrackedSummary}). Jira was NOT modified — open Jira project ${safeProject} → Daily Sync to review and approve.`,
+    ...(ticketsResult.note ? { note: ticketsResult.note } : {}),
+    ...(ticketsResult.availableProjects
+      ? { availableProjects: ticketsResult.availableProjects }
+      : {}),
+    message: `Queued ${created.length} proposed update(s) in SyncPulse Daily Sync for ${projectsLabel} (${matchedSummary}${untrackedSummary}). Jira was NOT modified — open Jira project ${projectsLabel} → Daily Sync to review and approve.`,
   };
 }
 
@@ -123,15 +164,24 @@ async function syncWorkSession(
 async function buildPendingAndQuietState(
   projectKey,
   dateInput = null,
-  { allowAppFallback = false, timezone = null, timezoneOffsetMinutes = null } = {}
+  {
+    allowAppFallback = false,
+    fallbackToAllProjects = false,
+    timezone = null,
+    timezoneOffsetMinutes = null,
+  } = {}
 ) {
-  const safeProject = sanitizeProjectKey(projectKey);
+  const requestedProject = fallbackToAllProjects
+    ? normalizeOptionalProjectKey(projectKey)
+    : sanitizeProjectKey(projectKey);
   const dateKey = getDateKey(dateInput, { timezone, timezoneOffsetMinutes });
 
-  const [ticketsResult, allUpdatesToday] = await Promise.all([
-    fetchActiveTickets(safeProject, { allowAppFallback }),
-    listUpdatesForDate(dateKey, safeProject),
-  ]);
+  const ticketsResult = await fetchActiveTickets(requestedProject, {
+    allowAppFallback,
+    fallbackToAllProjects,
+  });
+  const effectiveProject = ticketsResult.projectKey;
+  const allUpdatesToday = await listUpdatesForDate(dateKey, effectiveProject);
 
   const activeTickets = ticketsResult.tickets;
   const ticketMap = new Map(activeTickets.map((t) => [t.key, t]));
@@ -180,9 +230,13 @@ async function buildPendingAndQuietState(
   const dismissedToday = allUpdatesToday.filter((u) => u.status === 'dismissed').length;
 
   return {
-    projectKey: safeProject,
+    projectKey: effectiveProject,
     date: dateKey,
     ticketScope: ticketsResult.scope,
+    ...(ticketsResult.note ? { note: ticketsResult.note } : {}),
+    ...(ticketsResult.availableProjects
+      ? { availableProjects: ticketsResult.availableProjects }
+      : {}),
     pending,
     quietTickets,
     activeTickets,
@@ -359,18 +413,22 @@ export async function syncWorkSessionAction(payload) {
         sourceTool: payload?.sourceTool,
         date: payload?.date,
       },
-      { allowAppFallback: true }
+      { allowAppFallback: true, autoDetectProject: true }
     );
 
     return {
       ok: true,
       projectKey: result.projectKey,
+      projectKeys: result.projectKeys,
       date: result.date,
+      ticketScope: result.ticketScope,
       queuedCount: result.queuedCount,
       matchedKeys: result.matchedKeys,
       untrackedCount: result.untrackedCount,
+      ...(result.note ? { note: result.note } : {}),
       proposals: result.proposals.map((p) => ({
         updateId: p.id,
+        projectKey: p.projectKey,
         matchedTicketKey: p.matchedTicketKey,
         candidateTickets: p.candidateTickets,
         proposedAction: p.proposedAction,
@@ -386,18 +444,29 @@ export async function syncWorkSessionAction(payload) {
 
 /**
  * MCP / Rovo Action: `get-active-tickets`
- * Fetches open sprint/backlog issues for a Jira project via `/rest/api/3/search/jql`.
+ * Fetches open sprint/backlog issues for a Jira project (or across all accessible
+ * projects when `projectKey` is omitted or not found) via `/rest/api/3/search/jql`.
  */
 export async function getActiveTicketsAction(payload) {
   try {
-    const projectKey = payload?.projectKey;
-    const result = await fetchActiveTickets(projectKey, { allowAppFallback: true });
+    const result = await fetchActiveTickets(payload?.projectKey, {
+      allowAppFallback: true,
+      fallbackToAllProjects: true,
+    });
     return {
       projectKey: result.projectKey,
+      ...(result.requestedProjectKey
+        ? { requestedProjectKey: result.requestedProjectKey }
+        : {}),
       scope: result.scope,
+      ...(result.note ? { note: result.note } : {}),
+      ...(result.availableProjects
+        ? { availableProjects: result.availableProjects }
+        : {}),
       ticketCount: result.tickets.length,
       tickets: result.tickets.map((t) => ({
         key: t.key,
+        projectKey: t.projectKey,
         summary: t.summary,
         description: t.description,
         status: t.status,
@@ -451,14 +520,21 @@ export async function listPendingUpdatesAction(payload) {
   try {
     const state = await buildPendingAndQuietState(payload?.projectKey, payload?.date, {
       allowAppFallback: true,
+      fallbackToAllProjects: true,
     });
     return {
       projectKey: state.projectKey,
       date: state.date,
+      ticketScope: state.ticketScope,
+      ...(state.note ? { note: state.note } : {}),
+      ...(state.availableProjects
+        ? { availableProjects: state.availableProjects }
+        : {}),
       counts: state.counts,
       pendingUpdates: state.pending,
       quietTickets: state.quietTickets.map((t) => ({
         key: t.key,
+        projectKey: t.projectKey,
         summary: t.summary,
         status: t.status,
         assignee: t.assignee,

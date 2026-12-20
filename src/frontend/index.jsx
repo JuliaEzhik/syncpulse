@@ -592,7 +592,7 @@ const App = () => {
                   value={MCP_SERVER_URL}
                 />
                 <HelperMessage>
-                  Add this MCP URL in Copilot Studio or Claude, sign in with Atlassian, then say &apos;Sync my work to Jira&apos;.
+                  Add this MCP URL in Copilot Studio or Claude, sign in with Atlassian, then say &apos;Sync my work to Jira&apos; — project keys and tickets are matched automatically.
                 </HelperMessage>
               </Stack>
             </Stack>

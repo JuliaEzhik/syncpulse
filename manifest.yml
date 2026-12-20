@@ -30,17 +30,19 @@ modules:
         confirms they want to apply a specific updateId.
 
         Workflow:
-        1. When a user says "Sync my work to Jira" or shares a summary of what
-           they worked on today, prefer calling sync_work_session with their
-           projectKey, workSummary (plain text or bullets), and sourceTool. It
-           automatically matches open Jira tickets, applies the strict Done
-           guardrail server-side, and queues proposals into Daily Sync.
+        1. When a user finishes or deploys work, says "Sync my work to Jira", or
+           shares a summary of what they worked on today, call sync_work_session
+           with workSummary (plain text or bullets) and sourceTool. projectKey is
+           optional — omit it to auto-detect across all accessible Jira projects.
+           It matches open tickets, enforces the strict Done guardrail
+           server-side, and queues proposals into Daily Sync.
         2. When a user asks "What did I work on today?", "Show pending updates",
            or "Which sprint tickets had no activity?", call list-pending-updates
-           for their Jira projectKey and summarize both pending AI proposals and
-           quiet sprint tickets clearly.
-        3. For fine-grained control over a single proposal, call
-           get-active-tickets and save-proposed-update directly.
+           (projectKey optional) and summarize pending AI proposals and quiet
+           sprint tickets clearly.
+        3. For fine-grained control or project discovery, call get-active-tickets
+           (projectKey optional — omit it to see open tickets across all projects
+           and discover real project keys) and save-proposed-update directly.
 
         Strict ticket matching & classification rules:
         - Match exact Jira ticket keys first (e.g., DATA-14).
@@ -74,16 +76,16 @@ modules:
       function: sync-session-fn
       actionVerb: CREATE
       description: >-
-        Sync a plain-text summary of what the user worked on today into Jira
-        Daily Sync for review. Pass projectKey, workSummary (plain text or
-        bullet points of today's work), and sourceTool (copilot, cursor, claude,
-        or other). Never mutates Jira directly.
+        Queue a summary of completed, deployed, or in-progress work into Jira
+        Daily Sync for human review. Omit projectKey to auto-detect across all
+        Jira projects. Call after finishing or deploying tasks. Never mutates
+        Jira directly.
       inputs:
         projectKey:
           title: Project key
           type: string
-          required: true
-          description: Jira project key, for example CE, CORE, or DATA.
+          required: false
+          description: Optional Jira project key (e.g. DP, CORE). Omit to auto-detect across all projects.
         workSummary:
           title: Work summary
           type: string
@@ -104,15 +106,15 @@ modules:
       function: get-tickets-fn
       actionVerb: GET
       description: >-
-        Fetch open sprint and backlog Jira issues for a projectKey via
-        /rest/api/3/search/jql, returning key, summary, trimmed description,
-        status, labels, and assignee.
+        Fetch open sprint and backlog Jira issues via /rest/api/3/search/jql.
+        Omit projectKey to search across all accessible Jira projects and
+        discover real project keys.
       inputs:
         projectKey:
           title: Project key
           type: string
-          required: true
-          description: Jira project key, for example CORE, DATA, or ENG.
+          required: false
+          description: Optional Jira project key. Omit to search across all accessible projects.
     - key: save-proposed-update
       name: Save proposed Jira update
       function: save-update-fn
@@ -177,14 +179,15 @@ modules:
       function: list-updates-fn
       actionVerb: GET
       description: >-
-        List today's pending SyncPulse proposals for a projectKey plus
-        quietTickets (open sprint/project Jira issues with zero activity today).
+        List today's pending SyncPulse proposals plus quietTickets (open Jira
+        issues with zero activity today). Omit projectKey to inspect all
+        accessible projects.
       inputs:
         projectKey:
           title: Project key
           type: string
-          required: true
-          description: Jira project key, for example CORE or DATA.
+          required: false
+          description: Optional Jira project key. Omit to inspect all accessible projects.
         date:
           title: Date (YYYY-MM-DD)
           type: string

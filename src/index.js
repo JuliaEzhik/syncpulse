@@ -41,6 +41,7 @@ import {
 } from './lib/storage';
 import {
   buildDataEngineerDemoProposals,
+  extractCommitUrl,
   parseChatSummaryToProposals,
 } from './lib/matcher';
 
@@ -63,7 +64,7 @@ const SOURCE_LABELS = {
  * summary for the AI assistant or UI.
  */
 async function syncWorkSession(
-  { projectKey = null, workSummary, sourceTool = 'other', date = null },
+  { projectKey = null, workSummary, sourceTool = 'other', commitUrl = null, date = null },
   { allowAppFallback = false, autoDetectProject = false } = {}
 ) {
   const requestedProject = autoDetectProject
@@ -90,7 +91,8 @@ async function syncWorkSession(
     rawSummary,
     ticketsResult.tickets,
     normalizedSource,
-    ticketsResult.projectKey || ''
+    ticketsResult.projectKey || '',
+    commitUrl
   );
 
   // Determine a safe fallback projectKey for untracked work items when projectKey was omitted/guessed
@@ -314,6 +316,12 @@ async function applyApprovedUpdate(
     edits?.proposedTitle !== undefined ? edits.proposedTitle : record.proposedTitle || ''
   ).trim();
 
+  const rawCommitUrl = String(
+    edits?.commitUrl !== undefined ? edits.commitUrl : record.commitUrl || ''
+  ).trim();
+  const effectiveCommitUrl =
+    rawCommitUrl && /^https:\/\/[^\s]+$/i.test(rawCommitUrl) ? rawCommitUrl : null;
+
   const sourceLabel = SOURCE_LABELS[record.sourceTool] || record.sourceTool;
   const footerNote = `Synced via SyncPulse (${sourceLabel}) — human-approved daily reconciliation.`;
 
@@ -327,6 +335,7 @@ async function applyApprovedUpdate(
         title,
         description: `${effectiveComment}\n\nEvidence: ${record.evidenceQuote || effectiveComment}`,
         footerNote,
+        commitUrl: effectiveCommitUrl,
         labels: ['syncpulse', `source-${record.sourceTool}`],
       },
       { allowAppFallback }
@@ -353,7 +362,7 @@ async function applyApprovedUpdate(
       effectiveTicketKey,
       effectiveComment,
       footerNote,
-      { allowAppFallback }
+      { allowAppFallback, commitUrl: effectiveCommitUrl }
     );
 
     const statusFragment = transitionOutcome?.transitioned
@@ -414,6 +423,7 @@ export async function syncWorkSessionAction(payload) {
         projectKey: payload?.projectKey,
         workSummary: payload?.workSummary,
         sourceTool: payload?.sourceTool,
+        commitUrl: payload?.commitUrl,
         date: payload?.date,
       },
       { allowAppFallback: true, autoDetectProject: true }
@@ -436,6 +446,7 @@ export async function syncWorkSessionAction(payload) {
         candidateTickets: p.candidateTickets,
         proposedAction: p.proposedAction,
         proposedTitle: p.proposedTitle,
+        commitUrl: p.commitUrl,
         confidence: p.confidence,
       })),
       message: result.message,
@@ -503,6 +514,10 @@ export async function saveProposedUpdateAction(payload) {
       proposedComment: payload?.proposedComment,
       confidence: payload?.confidence,
       evidenceQuote: payload?.evidenceQuote,
+      commitUrl:
+        payload?.commitUrl ||
+        extractCommitUrl(payload?.proposedComment) ||
+        extractCommitUrl(payload?.evidenceQuote),
       date: payload?.date,
     });
 

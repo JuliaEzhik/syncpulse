@@ -21,6 +21,7 @@ import ForgeReconciler, {
   HelperMessage,
   Inline,
   Label,
+  Link,
   LinkButton,
   LoadingButton,
   Lozenge,
@@ -109,11 +110,21 @@ const CONFIDENCE_META = {
 };
 
 const ACTION_META = {
-  transition_done: { label: 'Move to Done', appearance: 'success' },
-  keep_in_progress: { label: 'Keep In Progress', appearance: 'information' },
-  comment_only: { label: 'Comment only', appearance: 'neutral' },
-  create_ticket: { label: 'Create ticket', appearance: 'discovery' },
+  transition_done: { label: 'Move to Done', targetLabel: 'Done', appearance: 'success' },
+  keep_in_progress: {
+    label: 'Move to In Progress',
+    targetLabel: 'In Progress',
+    appearance: 'information',
+  },
+  comment_only: { label: 'Comment only', targetLabel: null, appearance: 'neutral' },
+  create_ticket: { label: 'Create ticket', targetLabel: null, appearance: 'discovery' },
 };
+
+const MATCHED_ACTION_OPTIONS = [
+  { label: 'Move to Done', value: 'transition_done' },
+  { label: 'Move to In Progress', value: 'keep_in_progress' },
+  { label: 'Comment only (keep current status)', value: 'comment_only' },
+];
 
 const SOURCE_OPTIONS = [
   { label: 'Cursor', value: 'cursor' },
@@ -149,6 +160,7 @@ const App = () => {
   const [commentDrafts, setCommentDrafts] = useState({});
   const [titleDrafts, setTitleDrafts] = useState({});
   const [ticketOverrides, setTicketOverrides] = useState({});
+  const [actionOverrides, setActionOverrides] = useState({});
   const [busyCardIds, setBusyCardIds] = useState({});
   const [approvingAll, setApprovingAll] = useState(false);
 
@@ -203,6 +215,7 @@ const App = () => {
         setCommentDrafts(nextComments);
         setTitleDrafts(nextTitles);
         setTicketOverrides({});
+        setActionOverrides({});
 
         if (data.reminderSettings) {
           setReminderEnabled(Boolean(data.reminderSettings.enabled));
@@ -246,9 +259,10 @@ const App = () => {
       const edits = {
         projectKey,
         matchedTicketKey: selectedTicket,
-        proposedAction: item.proposedAction,
+        proposedAction: actionOverrides[item.id] ?? item.proposedAction,
         proposedComment: commentDrafts[item.id] ?? item.proposedComment,
         proposedTitle: titleDrafts[item.id] ?? item.proposedTitle,
+        commitUrl: item.commitUrl || null,
       };
 
       const res = await invoke('applyUpdate', {
@@ -314,9 +328,10 @@ const App = () => {
             ticketOverrides[item.id] !== undefined
               ? ticketOverrides[item.id]
               : item.matchedTicketKey,
-          proposedAction: item.proposedAction,
+          proposedAction: actionOverrides[item.id] ?? item.proposedAction,
           proposedComment: commentDrafts[item.id] ?? item.proposedComment,
           proposedTitle: titleDrafts[item.id] ?? item.proposedTitle,
+          commitUrl: item.commitUrl || null,
         };
       }
 
@@ -670,8 +685,12 @@ const App = () => {
                 const sourceInfo = SOURCE_META[item.sourceTool] || SOURCE_META.manual;
                 const confidenceInfo =
                   CONFIDENCE_META[item.confidence] || CONFIDENCE_META.medium;
+                const effectiveAction = actionOverrides[item.id] ?? item.proposedAction;
                 const actionInfo =
-                  ACTION_META[item.proposedAction] || ACTION_META.comment_only;
+                  ACTION_META[effectiveAction] || ACTION_META.comment_only;
+                const selectedActionOption =
+                  MATCHED_ACTION_OPTIONS.find((opt) => opt.value === effectiveAction) ||
+                  MATCHED_ACTION_OPTIONS[2];
 
                 const selectedTicketKey =
                   ticketOverrides[item.id] !== undefined
@@ -757,9 +776,41 @@ const App = () => {
                                 'Matched Jira issue'}
                             </Text>
                             {liveTicket?.status && (
-                              <Lozenge appearance="neutral">{liveTicket.status}</Lozenge>
+                              <Inline space="space.075" alignBlock="center">
+                                <Lozenge appearance="neutral">{liveTicket.status}</Lozenge>
+                                {actionInfo.targetLabel ? (
+                                  <Inline space="space.075" alignBlock="center">
+                                    <Text color="color.text.subtle">→</Text>
+                                    <Lozenge appearance={actionInfo.appearance}>
+                                      {actionInfo.targetLabel}
+                                    </Lozenge>
+                                  </Inline>
+                                ) : (
+                                  <Text color="color.text.subtle">(status unchanged)</Text>
+                                )}
+                              </Inline>
                             )}
                           </Inline>
+
+                          {/* Action override selector so developer can adjust target status before Approve */}
+                          <Stack space="space.050">
+                            <Label labelFor={`action-${item.id}`}>
+                              Status update on Approve
+                            </Label>
+                            <Select
+                              inputId={`action-${item.id}`}
+                              isDisabled={isBusy}
+                              options={MATCHED_ACTION_OPTIONS}
+                              value={selectedActionOption}
+                              onChange={(opt) => {
+                                if (!opt?.value) return;
+                                setActionOverrides((prev) => ({
+                                  ...prev,
+                                  [item.id]: opt.value,
+                                }));
+                              }}
+                            />
+                          </Stack>
 
                           {/* Clickable candidate ticket switcher when confidence is medium/low */}
                           {showCandidateSwitcher && (
@@ -800,6 +851,16 @@ const App = () => {
                             Evidence from AI chat
                           </Text>
                           <Text>{item.evidenceQuote}</Text>
+                          {item.commitUrl && (
+                            <Inline space="space.075" alignBlock="center" shouldWrap>
+                              <Text weight="semibold" color="color.text.subtle">
+                                Commit / PR:
+                              </Text>
+                              <Link href={item.commitUrl} openNewTab>
+                                {item.commitUrl}
+                              </Link>
+                            </Inline>
+                          )}
                         </Stack>
                       </Box>
 

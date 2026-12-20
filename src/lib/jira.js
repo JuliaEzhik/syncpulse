@@ -87,9 +87,9 @@ export function trimText(text, maxLength = MAX_DESCRIPTION_LENGTH) {
 
 /**
  * Converts plain text paragraphs into a valid Jira Cloud v3 ADF document.
- * Optionally appends an italicized footer line for auditability.
+ * Optionally appends a clickable Commit/PR link and an italicized audit footer.
  */
-export function buildAdfDocument(text, footerNote = null) {
+export function buildAdfDocument(text, footerNote = null, commitUrl = null) {
   const lines = String(text || '')
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -101,6 +101,21 @@ export function buildAdfDocument(text, footerNote = null) {
       content: [{ type: 'text', text: line }],
     })
   );
+
+  const cleanCommitUrl = String(commitUrl || '').trim();
+  if (cleanCommitUrl && /^https:\/\/[^\s]+$/i.test(cleanCommitUrl)) {
+    paragraphs.push({
+      type: 'paragraph',
+      content: [
+        { type: 'text', text: 'Commit / PR: ', marks: [{ type: 'strong' }] },
+        {
+          type: 'text',
+          text: cleanCommitUrl,
+          marks: [{ type: 'link', attrs: { href: cleanCommitUrl } }],
+        },
+      ],
+    });
+  }
 
   if (footerNote) {
     paragraphs.push({
@@ -506,7 +521,7 @@ export async function addIssueComment(
   issueKey,
   commentText,
   footerNote,
-  { allowAppFallback = false } = {}
+  { allowAppFallback = false, commitUrl = null } = {}
 ) {
   const safeIssueKey = sanitizeIssueKey(issueKey);
   const response = await requestJiraWithAuth(
@@ -518,7 +533,7 @@ export async function addIssueComment(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        body: buildAdfDocument(commentText, footerNote),
+        body: buildAdfDocument(commentText, footerNote, commitUrl),
       }),
     },
     { allowAppFallback }
@@ -586,7 +601,7 @@ async function resolveTaskIssueType(projectKey, { allowAppFallback = false } = {
  */
 export async function createProjectTask(
   projectKey,
-  { title, description, footerNote, labels = ['syncpulse'] },
+  { title, description, footerNote, commitUrl = null, labels = ['syncpulse'] },
   { allowAppFallback = false } = {}
 ) {
   const safeProjectKey = sanitizeProjectKey(projectKey);
@@ -610,7 +625,7 @@ export async function createProjectTask(
           project: { key: safeProjectKey },
           summary: cleanTitle,
           issuetype,
-          description: buildAdfDocument(description || cleanTitle, footerNote),
+          description: buildAdfDocument(description || cleanTitle, footerNote, commitUrl),
           labels,
         },
       }),

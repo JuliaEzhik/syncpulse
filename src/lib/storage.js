@@ -207,6 +207,12 @@ export function validateProposalPayload(payload) {
     .trim()
     .slice(0, 400);
 
+  const rawCommitUrl = String(payload.commitUrl || '').trim();
+  const commitUrl =
+    rawCommitUrl && /^https:\/\/[^\s]+$/i.test(rawCommitUrl)
+      ? rawCommitUrl.slice(0, 500)
+      : null;
+
   let proposedTitle = String(payload.proposedTitle || '').trim();
   if (proposedAction === 'create_ticket' && !proposedTitle) {
     // Derive a clean title from the first sentence of the comment if none was supplied
@@ -232,6 +238,7 @@ export function validateProposalPayload(payload) {
     proposedComment: proposedComment.slice(0, 1200),
     confidence,
     evidenceQuote,
+    commitUrl,
     isDemo: Boolean(payload.isDemo),
   };
 }

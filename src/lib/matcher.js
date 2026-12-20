@@ -31,7 +31,7 @@ const DOMAIN_TOOLS_REGEX =
 
 // Explicit completion signals required before proposing `transition_done`
 const COMPLETION_REGEX =
-  /\b(fixed|merged|deployed|shipped|finished|completed|resolved|released|launched|live\s+in\s+prod(uction)?|pushed\s+to\s+prod(uction)?|tests?\s+pass(ed|ing)?|all\s+[\w\s-]{0,20}tests?\s+pass(ed|ing)?|pr\s*#?\d+\s*merged|verified|rolled\s+out)\b/i;
+  /\b(fixed|merged|deployed|shipped|finished|completed|resolved|released|launched|closed|done|live\s+in\s+prod(uction)?|pushed\s+to\s+(prod(uction)?|main|master)|committed\s+(and|&)\s+pushed|tests?\s+pass(ed|ing)?|all\s+[\w\s-]{0,20}tests?\s+pass(ed|ing)?|pr\s*#?\d+\s*merged|verified|rolled\s+out)\b/i;
 
 // Exploration / question signals — NEVER allow `transition_done`
 const EXPLORATION_REGEX =
@@ -41,13 +41,17 @@ const EXPLORATION_REGEX =
 const STRONG_ONGOING_WORK_REGEX =
   /\b(debugging|investigating|started|working\s+on|in\s+progress|wip|partially|halfway|continuing|next\s+step|still\s+need|triag(ed|ing))\b/i;
 
-// Activity verbs that indicate ongoing work when no explicit completion/deploy signal is present
+// Activity / implementation / commit verbs that move a To Do ticket to In Progress when not yet completed/deployed
 const SOFT_ONGOING_WORK_REGEX =
-  /\b(implementing|building|refactoring|drafting)\b/i;
+  /\b(implementing|building|refactoring|drafting|committed|pushed|opened\s+pr|pr\s+opened|in\s+review|code\s+review|implemented|built|added|created|updated|wired|styled)\b/i;
 
 // Negation / incomplete guards override incidental completion terms
 const EXPLICITLY_INCOMPLETE_REGEX =
   /\b(haven't|have\s+not|not\s+yet|didn't|did\s+not|not\s+implemented|untested|still\s+wip|not\s+merged|not\s+deployed|not\s+fixed)\b/i;
+
+// Matches GitHub, GitLab, or Bitbucket commit / PR URLs embedded in a work summary
+const COMMIT_OR_PR_URL_REGEX =
+  /https:\/\/(?:github\.com|gitlab\.com|bitbucket\.org)\/[^\s)>]+/i;
 
 // Matches explicit Jira issue keys like CE-12, CORE-4, DATA-104
 const JIRA_KEY_REGEX = /\b([A-Z][A-Z0-9_]{1,15}-\d+)\b/g;
@@ -163,15 +167,24 @@ export function classifyProposedAction(text, hasMatchedTicket) {
     return 'transition_done';
   }
 
+  // Brainstorming, research, or open questions stay comment-only (don't move To Do -> In Progress)
+  if (hasExploration && !hasStrongOngoing) {
+    return 'comment_only';
+  }
+
   if (hasStrongOngoing || hasSoftOngoing) {
     return 'keep_in_progress';
   }
 
-  if (hasExploration) {
-    return 'comment_only';
-  }
-
   return 'comment_only';
+}
+
+/**
+ * Extracts a GitHub, GitLab, or Bitbucket commit/PR URL from plain text if present.
+ */
+export function extractCommitUrl(text) {
+  const match = String(text || '').match(COMMIT_OR_PR_URL_REGEX);
+  return match ? match[0].replace(/[.,;]+$/, '') : null;
 }
 
 /**
@@ -197,10 +210,12 @@ export function matchChunkToTickets(
   chunk,
   openTickets,
   sourceTool = 'cursor',
-  projectKey = ''
+  projectKey = '',
+  explicitCommitUrl = null
 ) {
   const tickets = Array.isArray(openTickets) ? openTickets : [];
   const ticketByKey = new Map(tickets.map((t) => [t.key.toUpperCase(), t]));
+  const commitUrl = explicitCommitUrl || extractCommitUrl(chunk);
 
   // 1. Exact Jira ticket key match (e.g. CE-12) -> confidence: "high"
   const mentionedKeys = [];
@@ -227,6 +242,7 @@ export function matchChunkToTickets(
       proposedComment: chunk.slice(0, 400),
       confidence: 'high',
       evidenceQuote: chunk.slice(0, 240),
+      commitUrl,
     };
   }
 
@@ -305,6 +321,7 @@ export function matchChunkToTickets(
       proposedComment: chunk.slice(0, 400),
       confidence: 'high',
       evidenceQuote: chunk.slice(0, 240),
+      commitUrl,
     };
   }
 
@@ -340,6 +357,7 @@ export function matchChunkToTickets(
     proposedComment: chunk.slice(0, 400),
     confidence,
     evidenceQuote: chunk.slice(0, 240),
+    commitUrl,
   };
 }
 
@@ -350,11 +368,12 @@ export function parseChatSummaryToProposals(
   workSummary,
   openTickets,
   sourceTool,
-  projectKey
+  projectKey,
+  commitUrl = null
 ) {
   const chunks = splitSummaryIntoItems(workSummary);
   return chunks.map((chunk) =>
-    matchChunkToTickets(chunk, openTickets, sourceTool, projectKey)
+    matchChunkToTickets(chunk, openTickets, sourceTool, projectKey, commitUrl)
   );
 }
 

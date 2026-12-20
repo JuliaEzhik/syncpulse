@@ -96,6 +96,11 @@ modules:
           type: string
           required: true
           description: One of copilot, cursor, claude, or other.
+        commitUrl:
+          title: Commit or PR URL
+          type: string
+          required: false
+          description: Optional GitHub, GitLab, or Bitbucket commit or PR URL for this work.
         date:
           title: Date (YYYY-MM-DD)
           type: string

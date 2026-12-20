@@ -224,6 +224,18 @@ function normalizeReminderDays(rawDays) {
     .filter((day) => Number.isInteger(day) && day >= 0 && day <= 6);
 }
 
+function formatReminderDaysSummary(days) {
+  const unique = Array.from(new Set(days || []));
+  if (unique.length === 0) return 'No days selected';
+  if (unique.length === 7) return 'Every day';
+  const isWeekdays =
+    unique.length === 5 && WEEKDAY_REMINDER_DAYS.every((d) => unique.includes(d));
+  if (isWeekdays) return 'Weekdays (Mon–Fri)';
+  return REMINDER_DAY_OPTIONS.filter((opt) => unique.includes(opt.value))
+    .map((opt) => opt.label)
+    .join(', ');
+}
+
 function getBrowserTimezone(productContext) {
   if (productContext?.timezone) return productContext.timezone;
   try {
@@ -1575,100 +1587,143 @@ const App = () => {
                 {/* Card 2: Daily Reminder Settings */}
                 <Box xcss={settingsCardStyles}>
                   <Stack space="space.200">
-                    <Stack space="space.050">
-                      <Heading as="h2" size="small">
-                        Daily Reminder Settings
-                      </Heading>
-                      <Text color="color.text.subtle">
-                        Get a gentle end-of-day reminder only when unreviewed proposals are still waiting.
-                      </Text>
-                    </Stack>
-
-                    <Inline space="space.200" alignBlock="end" shouldWrap>
+                    {/* Header: Title + Master Active/Paused Toggle */}
+                    <Inline spread="space-between" alignBlock="start" shouldWrap>
                       <Stack space="space.050">
-                        <Label labelFor="reminder-enabled-toggle">Enable reminder</Label>
+                        <Heading as="h2" size="small">
+                          Daily Reminder Settings
+                        </Heading>
+                        <Text color="color.text.subtle">
+                          Get a gentle reminder only when unreviewed proposals are still waiting.
+                        </Text>
+                      </Stack>
+
+                      <Inline space="space.100" alignBlock="center">
+                        <Lozenge appearance={reminderEnabled ? 'success' : 'neutral'}>
+                          {reminderEnabled ? 'Active' : 'Paused'}
+                        </Lozenge>
                         <Toggle
                           id="reminder-enabled-toggle"
+                          label="Enable daily reminder"
                           isChecked={reminderEnabled}
                           onChange={() => setReminderEnabled((prev) => !prev)}
                         />
-                      </Stack>
+                      </Inline>
+                    </Inline>
 
-                      <Stack space="space.050">
-                        <Label labelFor="reminder-time-input">Review time (HH:MM)</Label>
-                        <Textfield
-                          id="reminder-time-input"
-                          width="small"
-                          value={reviewTime}
-                          placeholder="17:30"
-                          onChange={(e) => setReviewTime(e.target.value)}
-                        />
-                      </Stack>
+                    {/* Section 1: Schedule (Time + Timezone + Days) */}
+                    <Box xcss={modalPreviewSectionStyles}>
+                      <Stack space="space.200">
+                        <Text size="small" weight="semibold" color="color.text.subtle">
+                          Schedule
+                        </Text>
 
-                      <Stack space="space.050" grow="fill">
-                        <Label labelFor="reminder-webhook-input">
-                          Optional Teams / Slack Webhook URL
-                        </Label>
-                        <Textfield
-                          id="reminder-webhook-input"
-                          value={webhookUrl}
-                          placeholder="https://hooks.slack.com/services/..."
-                          onChange={(e) => setWebhookUrl(e.target.value)}
-                        />
+                        <Inline space="space.250" alignBlock="end" shouldWrap>
+                          <Stack space="space.050">
+                            <Label labelFor="reminder-time-input">Review time (24h HH:MM)</Label>
+                            <Textfield
+                              id="reminder-time-input"
+                              width="small"
+                              value={reviewTime}
+                              placeholder="17:30"
+                              onChange={(e) => setReviewTime(e.target.value)}
+                            />
+                          </Stack>
+
+                          <Stack space="space.050">
+                            <Label>Local timezone</Label>
+                            <Code>{getBrowserTimezone(context)}</Code>
+                          </Stack>
+                        </Inline>
+
+                        <Stack space="space.075">
+                          <Inline spread="space-between" alignBlock="center" shouldWrap>
+                            <Label>Active days</Label>
+                            <ButtonGroup label="Reminder day presets">
+                              <Button
+                                appearance="subtle"
+                                spacing="compact"
+                                isSelected={
+                                  reminderDays.length === 5 &&
+                                  WEEKDAY_REMINDER_DAYS.every((d) => reminderDays.includes(d))
+                                }
+                                onClick={() => setReminderDays([...WEEKDAY_REMINDER_DAYS])}
+                              >
+                                Weekdays
+                              </Button>
+                              <Button
+                                appearance="subtle"
+                                spacing="compact"
+                                isSelected={reminderDays.length === 7}
+                                onClick={() => setReminderDays([...ALL_REMINDER_DAYS])}
+                              >
+                                Every day
+                              </Button>
+                            </ButtonGroup>
+                          </Inline>
+
+                          <Inline space="space.150" shouldWrap>
+                            {REMINDER_DAY_OPTIONS.map((day) => (
+                              <Checkbox
+                                key={day.value}
+                                id={`reminder-day-${day.value}`}
+                                label={day.label}
+                                isChecked={reminderDays.includes(day.value)}
+                                onChange={() => {
+                                  setReminderDays((prev) =>
+                                    prev.includes(day.value)
+                                      ? prev.filter((value) => value !== day.value)
+                                      : [...prev, day.value]
+                                  );
+                                }}
+                              />
+                            ))}
+                          </Inline>
+
+                          {reminderEnabled && reminderDays.length === 0 ? (
+                            <ErrorMessage>Select at least one day to enable reminders.</ErrorMessage>
+                          ) : (
+                            <HelperMessage>
+                              Checked hourly on the selected days. Uncheck Sat & Sun to skip weekends.
+                            </HelperMessage>
+                          )}
+                        </Stack>
                       </Stack>
+                    </Box>
+
+                    {/* Section 2: Delivery Channel (Optional Webhook) */}
+                    <Stack space="space.050">
+                      <Label labelFor="reminder-webhook-input">
+                        Teams / Slack Webhook URL (optional)
+                      </Label>
+                      <Textfield
+                        id="reminder-webhook-input"
+                        value={webhookUrl}
+                        placeholder="https://hooks.slack.com/services/..."
+                        onChange={(e) => setWebhookUrl(e.target.value)}
+                      />
+                      <HelperMessage>
+                        Leave blank for an in-Jira banner only, or paste a Slack or Microsoft Teams incoming webhook URL.
+                      </HelperMessage>
+                    </Stack>
+
+                    {/* Footer: Live Schedule Summary + Save CTA */}
+                    <Inline spread="space-between" alignBlock="center" shouldWrap>
+                      <Text size="small" color="color.text.subtle">
+                        {reminderEnabled
+                          ? `Scheduled: ${reviewTime.trim() || '17:30'} · ${formatReminderDaysSummary(reminderDays)}`
+                          : 'Reminders are currently paused.'}
+                      </Text>
 
                       <LoadingButton
                         appearance="primary"
+                        isDisabled={reminderEnabled && reminderDays.length === 0}
                         isLoading={savingSettings}
                         onClick={handleSaveReminderSettings}
                       >
-                        Save
+                        Save reminder settings
                       </LoadingButton>
                     </Inline>
-
-                    <Stack space="space.075">
-                      <Inline spread="space-between" alignBlock="center" shouldWrap>
-                        <Label>Reminder days</Label>
-                        <ButtonGroup label="Reminder day presets">
-                          <Button
-                            appearance="subtle"
-                            spacing="compact"
-                            onClick={() => setReminderDays([...WEEKDAY_REMINDER_DAYS])}
-                          >
-                            Weekdays
-                          </Button>
-                          <Button
-                            appearance="subtle"
-                            spacing="compact"
-                            onClick={() => setReminderDays([...ALL_REMINDER_DAYS])}
-                          >
-                            Every day
-                          </Button>
-                        </ButtonGroup>
-                      </Inline>
-
-                      <Inline space="space.150" shouldWrap>
-                        {REMINDER_DAY_OPTIONS.map((day) => (
-                          <Checkbox
-                            key={day.value}
-                            id={`reminder-day-${day.value}`}
-                            label={day.label}
-                            isChecked={reminderDays.includes(day.value)}
-                            onChange={() => {
-                              setReminderDays((prev) =>
-                                prev.includes(day.value)
-                                  ? prev.filter((value) => value !== day.value)
-                                  : [...prev, day.value]
-                              );
-                            }}
-                          />
-                        ))}
-                      </Inline>
-
-                      <HelperMessage>
-                        Runs hourly in your local timezone on the selected days. Uncheck Sat & Sun to skip weekends.
-                      </HelperMessage>
-                    </Stack>
                   </Stack>
                 </Box>
 

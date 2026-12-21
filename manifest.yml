@@ -271,6 +271,7 @@ permissions:
         - address: '*.webhook.office.com'
         - address: '*.logic.azure.com'
         - address: '*.api.powerplatform.com'
+        - address: ntfy.sh
 app:
   runtime:
     name: nodejs26.x

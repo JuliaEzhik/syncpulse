@@ -8,13 +8,13 @@
  *    - `listPendingUpdatesAction`  (`list-pending-updates`)
  *    - `applyUpdateAction`         (`apply-update`)
  * 2. The hourly `scheduledTrigger` (`reminderTrigger`) that sets the daily
- *    review reminder banner in KVS and optionally posts to a Slack/Teams webhook.
+ *    review reminder banner in KVS, sends a desktop/phone push with an
+ *    Open Daily Sync button, and optionally posts to a Slack/Teams webhook.
  * 3. The Jira Project Page UI Kit Resolver (`handler`) supporting approval,
  *    dismissal, approve-all, quiet ticket quick updates, reminder settings,
  *    Data Engineer demo seeding, and live AI chat summary matching.
  */
 import Resolver from '@forge/resolver';
-import { fetch as forgeFetch } from '@forge/api';
 import {
   addIssueComment,
   createProjectTask,
@@ -34,6 +34,7 @@ import {
   getCurrentWeekday,
   getDateKey,
   normalizeReminderDays,
+  ensureReminderPushSettings,
   getReminderBannerRecord,
   getReminderSettingsRecord,
   listReminderProjects,
@@ -43,6 +44,12 @@ import {
   setReminderBannerRecord,
   updateProposalRecord,
 } from './lib/storage';
+import {
+  buildReminderMessage,
+  getNtfySubscribeUrl,
+  sendNtfyPush,
+  sendWebhookReminder,
+} from './lib/reminderPush';
 import {
   buildDataEngineerDemoProposals,
   classifyProposedAction,
@@ -779,8 +786,8 @@ export async function applyUpdateAction(payload) {
  * Hourly `scheduledTrigger` handler.
  * Checks each project with daily reminders enabled: if the current hour in the
  * user's timezone matches their preferred review hour AND there are unreviewed
- * proposals today, sets the `reminderDue` banner flag in KVS and optionally
- * sends a notification to the configured Teams/Slack webhook URL.
+ * proposals today, sets the `reminderDue` banner flag in KVS, sends a desktop
+ * push with an Open Daily Sync button, and optionally notifies Slack/Teams.
  */
 export async function reminderTrigger() {
   const projectKeys = await listReminderProjects();
@@ -788,7 +795,7 @@ export async function reminderTrigger() {
 
   for (const projectKey of projectKeys) {
     try {
-      const settings = await getReminderSettingsRecord(projectKey);
+      const settings = await ensureReminderPushSettings(projectKey);
       if (!settings?.enabled) continue;
 
       const [configuredHourStr] = String(settings.reviewTime || '17:30').split(':');
@@ -821,36 +828,44 @@ export async function reminderTrigger() {
       const existingBanner = await getReminderBannerRecord(projectKey, dateKey);
       let webhookSent = Boolean(existingBanner?.webhookSent);
       let webhookError = existingBanner?.webhookError || null;
+      let pushSent = Boolean(existingBanner?.pushSent);
+      let pushError = existingBanner?.pushError || null;
+      const reminderMessage = buildReminderMessage({
+        projectKey,
+        pendingItems,
+        reviewTime: settings.reviewTime,
+      });
+      const dailySyncUrl = settings.dailySyncUrl || '';
+
+      // Desktop/phone push at most once per day so IDE work is interrupted even
+      // when the reviewer is not looking at Jira.
+      if (settings.pushEnabled !== false && settings.ntfyTopic && !pushSent) {
+        try {
+          await sendNtfyPush({
+            topic: settings.ntfyTopic,
+            title: reminderMessage.title,
+            text: reminderMessage.text,
+            dailySyncUrl,
+          });
+          pushSent = true;
+          pushError = null;
+        } catch (pushErr) {
+          pushError = String(pushErr?.message || 'Desktop push delivery failed');
+          console.warn(`SyncPulse reminder push failed for ${projectKey}:`, pushError);
+        }
+      }
 
       // Send optional Slack/Teams webhook notification at most once per day
       if (settings.webhookUrl && !webhookSent) {
         try {
-          const previewList = pendingItems
-            .slice(0, 3)
-            .map((item) =>
-              item.matchedTicketKey
-                ? `• ${item.matchedTicketKey} (${item.proposedAction})`
-                : `• New ticket: ${item.proposedTitle || 'Untracked work'}`
-            )
-            .join('\n');
-
-          const messageText = `SyncPulse Daily Review (${projectKey}): You have ${pendingItems.length} pending AI update(s) waiting for approval.\n${previewList}`;
-
-          const webhookRes = await forgeFetch(settings.webhookUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              title: `SyncPulse Daily Sync — ${projectKey}`,
-              text: messageText,
-            }),
+          await sendWebhookReminder({
+            webhookUrl: settings.webhookUrl,
+            title: reminderMessage.title,
+            text: reminderMessage.text,
+            dailySyncUrl,
           });
-
-          if (webhookRes.ok) {
-            webhookSent = true;
-            webhookError = null;
-          } else {
-            webhookError = `Webhook returned HTTP ${webhookRes.status}`;
-          }
+          webhookSent = true;
+          webhookError = null;
         } catch (hookErr) {
           webhookError = String(hookErr?.message || 'Webhook delivery failed');
           console.warn(`SyncPulse reminder webhook failed for ${projectKey}:`, webhookError);
@@ -869,6 +884,8 @@ export async function reminderTrigger() {
         lastCheckedAt: checkedAt,
         webhookSent,
         webhookError,
+        pushSent,
+        pushError,
       });
     } catch (projectErr) {
       console.error(`SyncPulse reminderTrigger error for ${projectKey}:`, projectErr);
@@ -914,10 +931,27 @@ resolver.define('getInboxState', async (req) => {
   ]);
 
   const reminderBanner = await getReminderBannerRecord(projectKey, inbox.date);
+  let hydratedReminderSettings = reminderSettings?.enabled
+    ? await ensureReminderPushSettings(projectKey)
+    : reminderSettings;
+  if (
+    hydratedReminderSettings?.enabled &&
+    req?.payload?.dailySyncUrl &&
+    !hydratedReminderSettings.dailySyncUrl
+  ) {
+    hydratedReminderSettings = await saveReminderSettingsRecord(projectKey, {
+      ...hydratedReminderSettings,
+      dailySyncUrl: req.payload.dailySyncUrl,
+      siteUrl: req?.payload?.siteUrl || hydratedReminderSettings.siteUrl,
+    });
+  }
 
   return {
     ...inbox,
-    reminderSettings,
+    reminderSettings: {
+      ...hydratedReminderSettings,
+      ntfySubscribeUrl: getNtfySubscribeUrl(hydratedReminderSettings?.ntfyTopic),
+    },
     reminderBanner:
       reminderBanner && reminderBanner.due && !reminderBanner.dismissed && inbox.pending.length > 0
         ? reminderBanner
@@ -934,6 +968,91 @@ resolver.define('applyUpdate', async (req) => {
     allowAppFallback: false,
     dateHint: date,
   });
+});
+
+/**
+ * Saves developer edits to a pending proposal in KVS without mutating Jira.
+ * Used by Preview so reviewers can reassign tickets, edit comments/titles, and
+ * change the proposed action before they are ready to Approve.
+ */
+resolver.define('savePendingEdits', async (req) => {
+  const { updateId, date, edits } = req.payload || {};
+  const record = await findUpdateById(updateId, date);
+  if (!record) {
+    throw new Error(`Pending update "${updateId}" was not found.`);
+  }
+  if (record.status !== 'pending') {
+    throw new Error(`Update "${record.id}" is no longer pending and cannot be edited.`);
+  }
+
+  const incoming = edits || {};
+  let matchedTicketKey =
+    incoming.matchedTicketKey !== undefined
+      ? incoming.matchedTicketKey
+      : record.matchedTicketKey;
+  if (
+    matchedTicketKey === null ||
+    matchedTicketKey === '' ||
+    /^(null|none|untracked)$/i.test(String(matchedTicketKey).trim())
+  ) {
+    matchedTicketKey = null;
+  } else {
+    matchedTicketKey = sanitizeIssueKey(matchedTicketKey);
+  }
+
+  let proposedAction = String(incoming.proposedAction || record.proposedAction)
+    .trim()
+    .toLowerCase();
+  if (!ALLOWED_ACTIONS.includes(proposedAction)) {
+    proposedAction = record.proposedAction;
+  }
+  if (!matchedTicketKey) {
+    proposedAction = 'create_ticket';
+  } else if (proposedAction === 'create_ticket') {
+    proposedAction = 'comment_only';
+  }
+
+  const proposedComment = String(
+    incoming.proposedComment !== undefined
+      ? incoming.proposedComment
+      : record.proposedComment || ''
+  ).trim();
+  if (!proposedComment) {
+    throw new Error('Comment or description text cannot be empty.');
+  }
+
+  const proposedTitle = String(
+    incoming.proposedTitle !== undefined
+      ? incoming.proposedTitle
+      : record.proposedTitle || ''
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (proposedAction === 'create_ticket') {
+    if (!proposedTitle) {
+      throw new Error('A proposedTitle is required to create a new Jira ticket.');
+    }
+    if (proposedTitle.length > 255) {
+      throw new Error('Jira limits ticket summaries to 255 characters.');
+    }
+  }
+
+  const updated = await updateProposalRecord({
+    ...record,
+    matchedTicketKey,
+    matchedTicketSummary:
+      incoming.matchedTicketSummary !== undefined
+        ? incoming.matchedTicketSummary
+        : matchedTicketKey
+          ? record.matchedTicketSummary
+          : null,
+    proposedAction,
+    proposedComment: proposedComment.slice(0, 4000),
+    proposedTitle: proposedTitle || null,
+    commitUrl: incoming.commitUrl !== undefined ? incoming.commitUrl : record.commitUrl,
+  });
+
+  return { ok: true, update: updated };
 });
 
 /**
@@ -1120,7 +1239,60 @@ resolver.define('getReminderSettings', async (req) => {
 resolver.define('saveReminderSettings', async (req) => {
   const projectKey = resolveProjectKey(req);
   const saved = await saveReminderSettingsRecord(projectKey, req.payload || {});
-  return { ok: true, settings: saved };
+  return {
+    ok: true,
+    settings: {
+      ...saved,
+      ntfySubscribeUrl: getNtfySubscribeUrl(saved.ntfyTopic),
+    },
+  };
+});
+
+/**
+ * Sends an immediate desktop push so the reviewer can confirm the Open Daily
+ * Sync button without waiting for the scheduled review hour.
+ */
+resolver.define('sendTestReminderPush', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  let settings = await ensureReminderPushSettings(projectKey);
+  if (req?.payload?.dailySyncUrl && !settings.dailySyncUrl) {
+    settings = await saveReminderSettingsRecord(projectKey, {
+      ...settings,
+      dailySyncUrl: req.payload.dailySyncUrl,
+    });
+  }
+  if (settings.pushEnabled === false) {
+    throw new Error('Desktop push is turned off. Enable it and save reminder settings first.');
+  }
+
+  const dateKey = getDateKey(req?.payload?.date, {
+    timezone: settings.timezone,
+    timezoneOffsetMinutes: settings.timezoneOffsetMinutes,
+  });
+  const pendingItems = (await listUpdatesForDate(dateKey, projectKey)).filter(
+    (item) => item.status === 'pending'
+  );
+  const reminderMessage = buildReminderMessage({
+    projectKey,
+    pendingItems: pendingItems.length
+      ? pendingItems
+      : [{ proposedTitle: 'Sample pending proposal', proposedAction: 'create_ticket' }],
+    reviewTime: settings.reviewTime,
+  });
+
+  await sendNtfyPush({
+    topic: settings.ntfyTopic,
+    title: reminderMessage.title,
+    text: pendingItems.length
+      ? reminderMessage.text
+      : `Test push from SyncPulse. You have no pending proposals in ${projectKey} right now. Open Daily Sync to review later.`,
+    dailySyncUrl: settings.dailySyncUrl || req?.payload?.dailySyncUrl || '',
+  });
+
+  return {
+    ok: true,
+    ntfySubscribeUrl: getNtfySubscribeUrl(settings.ntfyTopic),
+  };
 });
 
 /**

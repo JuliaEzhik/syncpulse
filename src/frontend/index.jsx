@@ -4,7 +4,8 @@
  * Follows Atlassian Design System (ADS) best practices:
  * - Uniform-height, scannable review cards with calm metadata hierarchy
  * - Full Ticket / Update Preview Modal showing 100% of description/comment, commit link,
- *   and AI evidence, plus a dedicated Edit view enforcing Jira's 255-char summary limit
+ *   and AI evidence; the preview itself is editable, with Save (pending only) and
+ *   Close confirmation for unsaved edits. Jira summary limit is 255 characters.
  * - Native Tabs (Review Inbox, Quiet Tickets, Setup & Settings) and verified ADS tokens only
  */
 import React, { useCallback, useEffect, useState } from 'react';
@@ -81,7 +82,8 @@ const proposalCardStyles = xcss({
   borderStyle: 'solid',
   borderWidth: 'border.width',
   borderRadius: 'radius.medium',
-  padding: 'space.200',
+  padding: 'space.250',
+  width: '100%',
 });
 
 const modalPreviewSectionStyles = xcss({
@@ -157,10 +159,20 @@ const ticketTitlePressableStyles = xcss({
 
 const tabContentStyles = xcss({
   paddingBlockStart: 'space.250',
+  width: '100%',
 });
 
 const actionSelectWrapperStyles = xcss({
   minWidth: 'size.1000',
+});
+
+const modalFooterStartStyles = xcss({
+  width: '100%',
+});
+
+const modalCloseButtonStyles = xcss({
+  padding: 'space.050',
+  borderRadius: 'radius.small',
 });
 
 // ============================================================================
@@ -269,6 +281,17 @@ function getIssueBrowseUrl(productContext, issueKey) {
   return siteUrl ? `${siteUrl}/browse/${issueKey}` : `/browse/${issueKey}`;
 }
 
+function getDailySyncPageUrl(productContext, projectKey) {
+  const location = String(productContext?.extension?.location || '').trim();
+  if (/^https:\/\/.+/i.test(location)) return location;
+  const siteUrl = String(productContext?.siteUrl || '').replace(/\/$/, '');
+  const projectType = String(productContext?.extension?.project?.type || 'software');
+  const appId = '037419aa-50b7-45e1-8c2f-db4d515d01ae';
+  const moduleKey = productContext?.moduleKey || 'syncpulse-daily-sync';
+  if (!siteUrl || !projectKey) return '';
+  return `${siteUrl}/jira/${projectType}/projects/${projectKey}/apps/${appId}/${moduleKey}`;
+}
+
 function trimOnWordBoundary(text, maxChars) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (clean.length <= maxChars) return { text: clean, truncated: false };
@@ -309,13 +332,19 @@ const App = () => {
   const [titleDrafts, setTitleDrafts] = useState({});
   const [ticketOverrides, setTicketOverrides] = useState({});
   const [actionOverrides, setActionOverrides] = useState({});
+  const [expandedEvidenceIds, setExpandedEvidenceIds] = useState({});
   const [busyCardIds, setBusyCardIds] = useState({});
   const [approvingAll, setApprovingAll] = useState(false);
   const [dismissingAll, setDismissingAll] = useState(false);
 
   // Ticket Preview Modal state
   const [previewItemId, setPreviewItemId] = useState(null);
-  const [modalMode, setModalMode] = useState('preview'); // 'preview' | 'edit'
+  const [savingPreview, setSavingPreview] = useState(false);
+  const [unsavedClosePrompt, setUnsavedClosePrompt] = useState(false);
+  const [previewSaveNotice, setPreviewSaveNotice] = useState(null);
+  const [previewFormError, setPreviewFormError] = useState(null);
+  const [previewDescriptionExpanded, setPreviewDescriptionExpanded] = useState(false);
+  const [previewEvidenceExpanded, setPreviewEvidenceExpanded] = useState(false);
 
   // Quiet ticket quick-note state
   const [quietBusyKeys, setQuietBusyKeys] = useState({});
@@ -333,7 +362,11 @@ const App = () => {
   const [reviewTime, setReviewTime] = useState('17:30');
   const [webhookUrl, setWebhookUrl] = useState('');
   const [reminderDays, setReminderDays] = useState([...ALL_REMINDER_DAYS]);
+  const [pushEnabled, setPushEnabled] = useState(true);
+  const [ntfyTopic, setNtfyTopic] = useState('');
+  const [ntfySubscribeUrl, setNtfySubscribeUrl] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
+  const [sendingTestPush, setSendingTestPush] = useState(false);
 
   // Judge / Demo tools state
   const [seedingDemo, setSeedingDemo] = useState(false);
@@ -356,6 +389,8 @@ const App = () => {
           projectKey,
           timezone: tz,
           timezoneOffsetMinutes: offset,
+          dailySyncUrl: getDailySyncPageUrl(context, projectKey),
+          siteUrl: context?.siteUrl || '',
         });
         setInbox(data);
 
@@ -377,6 +412,9 @@ const App = () => {
           setReviewTime(data.reminderSettings.reviewTime || '17:30');
           setWebhookUrl(data.reminderSettings.webhookUrl || '');
           setReminderDays(normalizeReminderDays(data.reminderSettings.days));
+          setPushEnabled(data.reminderSettings.pushEnabled !== false);
+          setNtfyTopic(data.reminderSettings.ntfyTopic || '');
+          setNtfySubscribeUrl(data.reminderSettings.ntfySubscribeUrl || '');
         }
       } catch (err) {
         setFeedback({
@@ -402,14 +440,135 @@ const App = () => {
     setBusyCardIds((prev) => ({ ...prev, [id]: isBusy }));
   };
 
-  const openTicketPreview = (itemId, mode = 'preview') => {
+  const openTicketPreview = (itemId) => {
     setPreviewItemId(itemId);
-    setModalMode(mode);
+    setUnsavedClosePrompt(false);
+    setPreviewSaveNotice(null);
+    setPreviewFormError(null);
+    setPreviewDescriptionExpanded(false);
+    setPreviewEvidenceExpanded(false);
   };
 
   const closeTicketPreview = () => {
     setPreviewItemId(null);
-    setModalMode('preview');
+    setUnsavedClosePrompt(false);
+    setPreviewSaveNotice(null);
+    setPreviewFormError(null);
+    setPreviewDescriptionExpanded(false);
+    setPreviewEvidenceExpanded(false);
+  };
+
+  const collectPreviewEdits = (item) => {
+    const { selectedTicketKey, isCreateTicket, effectiveAction } =
+      resolveProposalTarget(item);
+    const liveTicket = selectedTicketKey
+      ? (inbox?.activeTickets || []).find((ticket) => ticket.key === selectedTicketKey)
+      : null;
+    return {
+      projectKey,
+      matchedTicketKey: selectedTicketKey,
+      matchedTicketSummary: isCreateTicket
+        ? null
+        : liveTicket?.summary || item.matchedTicketSummary || null,
+      proposedAction: effectiveAction,
+      proposedComment: commentDrafts[item.id] ?? item.proposedComment ?? '',
+      proposedTitle: (titleDrafts[item.id] ?? item.proposedTitle ?? '').trim(),
+      commitUrl: item.commitUrl || null,
+    };
+  };
+
+  const hasUnsavedPreviewChanges = (item) => {
+    if (!item) return false;
+    const edits = collectPreviewEdits(item);
+    const originalTicket = item.matchedTicketKey || null;
+    const originalAction = item.proposedAction || 'comment_only';
+    const originalComment = String(item.proposedComment || '');
+    const originalTitle = String(item.proposedTitle || '').trim();
+    return (
+      (edits.matchedTicketKey || null) !== originalTicket ||
+      edits.proposedAction !== originalAction ||
+      String(edits.proposedComment) !== originalComment ||
+      String(edits.proposedTitle || '') !== originalTitle
+    );
+  };
+
+  const revertPreviewDrafts = (item) => {
+    if (!item) return;
+    setCommentDrafts((prev) => ({ ...prev, [item.id]: item.proposedComment || '' }));
+    setTitleDrafts((prev) => ({ ...prev, [item.id]: item.proposedTitle || '' }));
+    setTicketOverrides((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+    setActionOverrides((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+  };
+
+  const requestCloseTicketPreview = () => {
+    const item = previewItemId
+      ? (inbox?.pending || []).find((entry) => entry.id === previewItemId)
+      : null;
+    if (item && hasUnsavedPreviewChanges(item)) {
+      setUnsavedClosePrompt(true);
+      return;
+    }
+    closeTicketPreview();
+  };
+
+  const handleSavePreviewEdits = async (item, { closeAfter = false } = {}) => {
+    if (!item) return false;
+    const edits = collectPreviewEdits(item);
+    if (!String(edits.proposedComment || '').trim()) {
+      setUnsavedClosePrompt(false);
+      setPreviewFormError('Comment or description text cannot be empty.');
+      return false;
+    }
+    if (
+      edits.proposedAction === 'create_ticket' &&
+      (!edits.proposedTitle || edits.proposedTitle.length > JIRA_SUMMARY_MAX_LENGTH)
+    ) {
+      setUnsavedClosePrompt(false);
+      setPreviewFormError(
+        edits.proposedTitle
+          ? `Jira limits ticket summaries to ${JIRA_SUMMARY_MAX_LENGTH} characters.`
+          : 'A ticket summary is required to create a Jira Task.'
+      );
+      return false;
+    }
+
+    setSavingPreview(true);
+    setFeedback(null);
+    setPreviewFormError(null);
+    try {
+      await invoke('savePendingEdits', {
+        updateId: item.storageKey || item.id,
+        date: inbox?.date,
+        edits,
+      });
+      setUnsavedClosePrompt(false);
+      if (closeAfter) {
+        closeTicketPreview();
+        setFeedback({
+          appearance: 'success',
+          title: 'Changes saved',
+          message: 'Your edits were saved to this pending proposal. Jira was not changed.',
+        });
+      } else {
+        setPreviewSaveNotice('Changes saved to this pending proposal. Jira was not changed.');
+      }
+      await loadInbox({ silent: true });
+      return true;
+    } catch (err) {
+      setUnsavedClosePrompt(false);
+      setPreviewFormError(err?.message || 'Unexpected error saving changes.');
+      return false;
+    } finally {
+      setSavingPreview(false);
+    }
   };
 
   const resolveProposalTarget = (item) => {
@@ -461,7 +620,7 @@ const App = () => {
     const effectiveTitle = (titleDrafts[item.id] ?? item.proposedTitle ?? '').trim();
 
     if (isCreateTicket && (!effectiveTitle || effectiveTitle.length > JIRA_SUMMARY_MAX_LENGTH)) {
-      openTicketPreview(item.id, 'edit');
+      openTicketPreview(item.id);
       return;
     }
 
@@ -664,12 +823,24 @@ const App = () => {
         timezoneOffsetMinutes: new Date().getTimezoneOffset(),
         webhookUrl: webhookUrl.trim(),
         days: reminderDays,
+        pushEnabled,
+        dailySyncUrl: getDailySyncPageUrl(context, projectKey),
+        siteUrl: context?.siteUrl || '',
       });
+      if (res?.settings) {
+        setNtfyTopic(res.settings.ntfyTopic || '');
+        setNtfySubscribeUrl(res.settings.ntfySubscribeUrl || '');
+        setPushEnabled(res.settings.pushEnabled !== false);
+      }
       setFeedback({
         appearance: 'success',
         title: 'Daily reminder settings saved',
         message: res?.settings?.enabled
-          ? `Hourly check enabled for ${res.settings.reviewTime} (${res.settings.timezone}) on the selected days.`
+          ? `Hourly check enabled for ${res.settings.reviewTime} (${res.settings.timezone}) on the selected days.${
+              res.settings.pushEnabled !== false
+                ? ' Desktop push will fire with an Open Daily Sync button.'
+                : ''
+            }`
           : 'Daily review reminders are paused.',
       });
     } catch (err) {
@@ -680,6 +851,35 @@ const App = () => {
       });
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const handleSendTestPush = async () => {
+    setSendingTestPush(true);
+    setFeedback(null);
+    try {
+      const res = await invoke('sendTestReminderPush', {
+        projectKey,
+        date: inbox?.date,
+        dailySyncUrl: getDailySyncPageUrl(context, projectKey),
+      });
+      if (res?.ntfySubscribeUrl) {
+        setNtfySubscribeUrl(res.ntfySubscribeUrl);
+      }
+      setFeedback({
+        appearance: 'success',
+        title: 'Test push sent',
+        message:
+          'Check your desktop or phone notification. Use Open Daily Sync on the push to return to this page.',
+      });
+    } catch (err) {
+      setFeedback({
+        appearance: 'error',
+        title: 'Could not send test push',
+        message: err?.message || 'Desktop push delivery failed.',
+      });
+    } finally {
+      setSendingTestPush(false);
     }
   };
 
@@ -940,6 +1140,29 @@ const App = () => {
     </Stack>
   );
 
+  const renderPreviewAccordion = ({ title, isExpanded, onToggle, children, panelStyles }) => (
+    <Stack space="space.100">
+      <Pressable xcss={accordionHeaderStyles} onClick={onToggle}>
+        <Inline spread="space-between" alignBlock="center" shouldWrap>
+          <Inline space="space.100" alignBlock="center" shouldWrap>
+            <Icon
+              glyph={isExpanded ? 'chevron-down' : 'chevron-right'}
+              label={isExpanded ? `Hide ${title}` : `Show ${title}`}
+              size="small"
+            />
+            <Text size="small" weight="semibold" color="color.text.subtle">
+              {title}
+            </Text>
+          </Inline>
+          <Text size="small" color="color.text.subtle">
+            {isExpanded ? 'Hide' : 'Show'}
+          </Text>
+        </Inline>
+      </Pressable>
+      {isExpanded ? <Box xcss={panelStyles}>{children}</Box> : null}
+    </Stack>
+  );
+
   const renderTicketPreviewModal = () => {
     if (!previewItem) return null;
 
@@ -963,7 +1186,6 @@ const App = () => {
     const titleTooLong = isCreateTicket && effectiveTitle.length > JIRA_SUMMARY_MAX_LENGTH;
 
     const effectiveBody = commentDrafts[previewItem.id] ?? previewItem.proposedComment ?? '';
-    const bodyLines = splitReadableLines(effectiveBody);
 
     // Build full target ticket picker options: ALL open project tickets + Create New Task
     const openTicketOptions = (inbox?.activeTickets || []).map((t) => ({
@@ -988,39 +1210,46 @@ const App = () => {
         (opt) => opt.value === (isCreateTicket ? CREATE_NEW_TICKET_VALUE : selectedTicketKey)
       ) || targetTicketOptions[targetTicketOptions.length - 1];
 
-    const isBusy = Boolean(busyCardIds[previewItem.id]) || approvingAll || dismissingAll;
+    const isBusy =
+      Boolean(busyCardIds[previewItem.id]) ||
+      approvingAll ||
+      dismissingAll ||
+      savingPreview;
 
     return (
-      <Modal onClose={closeTicketPreview} width="large">
+      <Modal onClose={requestCloseTicketPreview} width="large">
         <ModalHeader>
           <ModalTitle>
             {isCreateTicket
               ? `New Jira Task Preview (${projectKey})`
               : `Jira Update Preview — ${selectedTicketKey}`}
           </ModalTitle>
+          <Pressable
+            xcss={modalCloseButtonStyles}
+            padding="space.050"
+            isDisabled={isBusy}
+            onClick={requestCloseTicketPreview}
+          >
+            <Icon glyph="cross" label="Close preview" size="small" color="color.icon" />
+          </Pressable>
         </ModalHeader>
 
         <ModalBody>
           <Stack space="space.200">
-            {/* Mode Switcher + Summary Metadata */}
+            {previewFormError ? (
+              <SectionMessage appearance="error" title="Could not save changes">
+                <Text>{previewFormError}</Text>
+              </SectionMessage>
+            ) : null}
+            {previewSaveNotice ? (
+              <SectionMessage appearance="success" title="Saved">
+                <Text>{previewSaveNotice}</Text>
+              </SectionMessage>
+            ) : null}
             <Inline spread="space-between" alignBlock="center" shouldWrap>
-              <ButtonGroup label="Preview mode">
-                <Button
-                  appearance={modalMode === 'preview' ? 'primary' : 'default'}
-                  spacing="compact"
-                  onClick={() => setModalMode('preview')}
-                >
-                  Full Preview
-                </Button>
-                <Button
-                  appearance={modalMode === 'edit' ? 'primary' : 'default'}
-                  spacing="compact"
-                  onClick={() => setModalMode('edit')}
-                >
-                  Edit Details
-                </Button>
-              </ButtonGroup>
-
+              <Text size="small" color="color.text.subtle">
+                Read the full proposal here and edit it in place. Save keeps the card pending. Approve writes to Jira.
+              </Text>
               <Inline space="space.100" alignBlock="center" shouldWrap>
                 <Text size="small" color="color.text.subtle">
                   {`Source: ${sourceLabel}`}
@@ -1041,6 +1270,7 @@ const App = () => {
                     value={selectedTargetOption}
                     onChange={(opt) => {
                       if (!opt?.value) return;
+                      setPreviewSaveNotice(null);
                       handleTargetTicketChange(previewItem, opt.value);
                     }}
                   />
@@ -1062,6 +1292,7 @@ const App = () => {
                           value={selectedActionOption}
                           onChange={(opt) => {
                             if (!opt?.value) return;
+                            setPreviewSaveNotice(null);
                             setActionOverrides((prev) => ({
                               ...prev,
                               [previewItem.id]: opt.value,
@@ -1116,149 +1347,202 @@ const App = () => {
               </Stack>
             </Box>
 
-            {modalMode === 'preview' ? (
-              /* ============================================================
-                 FULL READABLE TICKET / UPDATE PREVIEW
-                 ============================================================ */
-              <Stack space="space.200">
+            <Stack space="space.200">
+              {isCreateTicket ? (
                 <Stack space="space.050">
-                  <Text size="small" weight="semibold" color="color.text.subtle">
-                    {isCreateTicket ? 'Ticket Summary (Title)' : 'Matched Jira Issue'}
-                  </Text>
-                  <Heading as="h2" size="medium">
-                    {effectiveTitle || '(Untitled task — click Edit Details to add a title)'}
-                  </Heading>
-                  {isCreateTicket && (
+                  <Inline spread="space-between" alignBlock="center">
+                    <Label labelFor="modal-task-title">Ticket Summary (Title)</Label>
                     <Text size="small" color="color.text.subtle">
                       {`${effectiveTitle.length} / ${JIRA_SUMMARY_MAX_LENGTH} characters (Jira summary limit)`}
                     </Text>
+                  </Inline>
+                  <Textfield
+                    id="modal-task-title"
+                    maxLength={JIRA_SUMMARY_MAX_LENGTH}
+                    isInvalid={titleIsEmpty || titleTooLong}
+                    isDisabled={isBusy}
+                    value={effectiveTitle}
+                    placeholder="Concise Jira ticket title (max 255 chars)"
+                    onChange={(e) => {
+                      setPreviewSaveNotice(null);
+                      setPreviewFormError(null);
+                      setTitleDrafts((prev) => ({
+                        ...prev,
+                        [previewItem.id]: e.target.value,
+                      }));
+                    }}
+                  />
+                  {titleIsEmpty ? (
+                    <ErrorMessage>A ticket summary is required to create a Jira Task.</ErrorMessage>
+                  ) : titleTooLong ? (
+                    <ErrorMessage>
+                      {`Jira limits ticket summaries to ${JIRA_SUMMARY_MAX_LENGTH} characters.`}
+                    </ErrorMessage>
+                  ) : effectiveTitle.length > JIRA_SUMMARY_RECOMMENDED_LENGTH ? (
+                    <HelperMessage>
+                      {`Valid for Jira (limit ${JIRA_SUMMARY_MAX_LENGTH} chars), though titles under ${JIRA_SUMMARY_RECOMMENDED_LENGTH} chars scan best on sprint boards.`}
+                    </HelperMessage>
+                  ) : (
+                    <HelperMessage>
+                      {`Jira enforces a ${JIRA_SUMMARY_MAX_LENGTH}-character limit on ticket summaries.`}
+                    </HelperMessage>
                   )}
                 </Stack>
-
-                <Box xcss={modalPreviewSectionStyles}>
-                  <Stack space="space.100">
-                    <Text size="small" weight="semibold" color="color.text.subtle">
-                      {isCreateTicket
-                        ? 'Full Ticket Description'
-                        : 'Full Comment to Post in Jira'}
-                    </Text>
-                    {bodyLines.length > 0 ? (
-                      <Stack space="space.075">
-                        {bodyLines.map((line, index) => (
-                          <Text key={`preview-line-${index}`}>{line}</Text>
-                        ))}
-                      </Stack>
-                    ) : (
-                      <Text color="color.text.subtle">No description or comment text yet.</Text>
-                    )}
-                  </Stack>
-                </Box>
-
-                {!isCreateTicket && liveTicket?.description && (
-                  <Box xcss={modalMetaBarStyles}>
-                    <Stack space="space.050">
-                      <Text size="small" weight="semibold" color="color.text.subtle">
-                        {`Current ${selectedTicketKey} Description in Jira`}
-                      </Text>
-                      <Text color="color.text.subtle">{liveTicket.description}</Text>
-                    </Stack>
-                  </Box>
-                )}
-
-                {previewItem.evidenceQuote && (
-                  <Box xcss={evidenceBoxStyles}>
-                    <Stack space="space.050">
-                      <Text size="small" weight="semibold" color="color.text.subtle">
-                        AI Session Evidence
-                      </Text>
-                      <Text>{previewItem.evidenceQuote}</Text>
-                    </Stack>
-                  </Box>
-                )}
-              </Stack>
-            ) : (
-              /* ============================================================
-                 EDIT VIEW (WITH JIRA 255-CHAR SUMMARY LIMIT)
-                 ============================================================ */
-              <Stack space="space.200">
-                {isCreateTicket && (
-                  <Stack space="space.050">
-                    <Inline spread="space-between" alignBlock="center">
-                      <Label labelFor="modal-task-title">Jira Task Summary (Title)</Label>
-                      <Text size="small" color="color.text.subtle">
-                        {`${effectiveTitle.length} / ${JIRA_SUMMARY_MAX_LENGTH}`}
-                      </Text>
-                    </Inline>
-                    <Textfield
-                      id="modal-task-title"
-                      maxLength={JIRA_SUMMARY_MAX_LENGTH}
-                      isInvalid={titleIsEmpty || titleTooLong}
-                      value={effectiveTitle}
-                      placeholder="Concise Jira ticket title (max 255 chars)"
-                      onChange={(e) =>
-                        setTitleDrafts((prev) => ({
-                          ...prev,
-                          [previewItem.id]: e.target.value,
-                        }))
-                      }
-                    />
-                    {titleIsEmpty ? (
-                      <ErrorMessage>A ticket summary is required to create a Jira Task.</ErrorMessage>
-                    ) : titleTooLong ? (
-                      <ErrorMessage>
-                        {`Jira limits ticket summaries to ${JIRA_SUMMARY_MAX_LENGTH} characters.`}
-                      </ErrorMessage>
-                    ) : effectiveTitle.length > JIRA_SUMMARY_RECOMMENDED_LENGTH ? (
-                      <HelperMessage>
-                        {`Valid for Jira (limit ${JIRA_SUMMARY_MAX_LENGTH} chars), though titles under ${JIRA_SUMMARY_RECOMMENDED_LENGTH} chars scan best on sprint boards.`}
-                      </HelperMessage>
-                    ) : (
-                      <HelperMessage>
-                        {`Jira enforces a ${JIRA_SUMMARY_MAX_LENGTH}-character limit on ticket summaries.`}
-                      </HelperMessage>
-                    )}
-                  </Stack>
-                )}
-
+              ) : (
                 <Stack space="space.050">
+                  <Text size="small" weight="semibold" color="color.text.subtle">
+                    Matched Jira Issue
+                  </Text>
+                  <Heading as="h2" size="medium">
+                    {effectiveTitle || 'Matched Jira issue'}
+                  </Heading>
+                </Stack>
+              )}
+
+              <Box xcss={modalPreviewSectionStyles}>
+                <Stack space="space.100">
                   <Label labelFor="modal-body-textarea">
-                    {isCreateTicket ? 'Ticket Description' : 'Comment to post in Jira'}
+                    {isCreateTicket
+                      ? 'Full Ticket Description'
+                      : 'Full Comment to Post in Jira'}
                   </Label>
                   <TextArea
                     id="modal-body-textarea"
                     minimumRows={8}
+                    isDisabled={isBusy}
                     value={effectiveBody}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      setPreviewSaveNotice(null);
+                      setPreviewFormError(null);
                       setCommentDrafts((prev) => ({
                         ...prev,
                         [previewItem.id]: e.target.value,
-                      }))
-                    }
+                      }));
+                    }}
                   />
                 </Stack>
-              </Stack>
-            )}
+              </Box>
+
+              {!isCreateTicket && liveTicket?.description
+                ? renderPreviewAccordion({
+                    title: `Current ${selectedTicketKey} Description in Jira`,
+                    isExpanded: previewDescriptionExpanded,
+                    onToggle: () => setPreviewDescriptionExpanded((prev) => !prev),
+                    panelStyles: modalMetaBarStyles,
+                    children: (
+                      <Text color="color.text.subtle">{liveTicket.description}</Text>
+                    ),
+                  })
+                : null}
+
+              {previewItem.evidenceQuote
+                ? renderPreviewAccordion({
+                    title: 'AI Session Evidence',
+                    isExpanded: previewEvidenceExpanded,
+                    onToggle: () => setPreviewEvidenceExpanded((prev) => !prev),
+                    panelStyles: evidenceBoxStyles,
+                    children: <Text>{previewItem.evidenceQuote}</Text>,
+                  })
+                : null}
+            </Stack>
           </Stack>
         </ModalBody>
 
         <ModalFooter>
-          <Button appearance="subtle" isDisabled={isBusy} onClick={closeTicketPreview}>
-            Close
-          </Button>
-          <Button
-            appearance="subtle"
-            isDisabled={isBusy}
-            onClick={() => handleDismissCard(previewItem)}
+          <Box xcss={modalFooterStartStyles}>
+            <Inline space="space.100" alignBlock="center">
+              <Button
+                appearance="subtle"
+                isDisabled={isBusy}
+                onClick={requestCloseTicketPreview}
+              >
+                Close
+              </Button>
+              <Button
+                appearance="subtle"
+                isDisabled={isBusy}
+                onClick={() => handleDismissCard(previewItem)}
+              >
+                Dismiss
+              </Button>
+            </Inline>
+          </Box>
+          <LoadingButton
+            appearance="default"
+            isLoading={savingPreview}
+            isDisabled={isBusy || !hasUnsavedPreviewChanges(previewItem)}
+            onClick={() => handleSavePreviewEdits(previewItem)}
           >
-            Dismiss
-          </Button>
+            Save
+          </LoadingButton>
           <LoadingButton
             appearance="primary"
-            isLoading={isBusy}
-            isDisabled={titleIsEmpty || titleTooLong}
+            isLoading={Boolean(busyCardIds[previewItem.id])}
+            isDisabled={isBusy || titleIsEmpty || titleTooLong}
             onClick={() => handleApproveCard(previewItem)}
           >
             Approve & Sync to Jira
+          </LoadingButton>
+        </ModalFooter>
+      </Modal>
+    );
+  };
+
+  const renderUnsavedClosePrompt = () => {
+    if (!unsavedClosePrompt || !previewItem) return null;
+    const isBusy =
+      Boolean(busyCardIds[previewItem.id]) || savingPreview || approvingAll || dismissingAll;
+
+    return (
+      <Modal onClose={() => setUnsavedClosePrompt(false)} width="small">
+        <ModalHeader>
+          <ModalTitle>Save changes?</ModalTitle>
+          <Pressable
+            xcss={modalCloseButtonStyles}
+            padding="space.050"
+            isDisabled={isBusy}
+            onClick={() => setUnsavedClosePrompt(false)}
+          >
+            <Icon glyph="cross" label="Keep editing" size="small" color="color.icon" />
+          </Pressable>
+        </ModalHeader>
+        <ModalBody>
+          <Stack space="space.100">
+            <Text>
+              You have unsaved edits on this proposal. Save them and keep the card pending, or dismiss the edits and close.
+            </Text>
+            {previewFormError ? <ErrorMessage>{previewFormError}</ErrorMessage> : null}
+          </Stack>
+        </ModalBody>
+        <ModalFooter>
+          <Box xcss={modalFooterStartStyles}>
+            <Inline space="space.100" alignBlock="center">
+              <Button
+                appearance="subtle"
+                isDisabled={isBusy}
+                onClick={() => setUnsavedClosePrompt(false)}
+              >
+                Keep editing
+              </Button>
+              <Button
+                appearance="subtle"
+                isDisabled={isBusy}
+                onClick={() => {
+                  revertPreviewDrafts(previewItem);
+                  closeTicketPreview();
+                }}
+              >
+                Dismiss
+              </Button>
+            </Inline>
+          </Box>
+          <LoadingButton
+            appearance="primary"
+            isLoading={savingPreview}
+            isDisabled={isBusy}
+            onClick={() => handleSavePreviewEdits(previewItem, { closeAfter: true })}
+          >
+            Save changes
           </LoadingButton>
         </ModalFooter>
       </Modal>
@@ -1380,7 +1664,7 @@ const App = () => {
 
   return (
     <Box xcss={pageContainerStyles}>
-      <Stack space="space.250">
+      <Stack space="space.250" grow="fill" alignInline="stretch">
         {/* ================================================================
             PAGE HEADER
            ================================================================ */}
@@ -1543,11 +1827,11 @@ const App = () => {
              -------------------------------------------------------------- */}
           <TabPanel>
             <Box xcss={tabContentStyles}>
-              <Stack space="space.200">
+              <Stack space="space.200" grow="fill" alignInline="stretch">
                 {pendingItems.length > 0 && (
                   <Inline spread="space-between" alignBlock="center" shouldWrap>
                     <Text color="color.text.subtle">
-                      Click Preview & Edit on any card to read the full ticket description or customize before approving.
+                      Review each proposal, edit comments or target status if needed, then click Approve.
                     </Text>
                     {pendingItems.length > 1 && (
                       <LoadingButton
@@ -1592,7 +1876,7 @@ const App = () => {
                     />
                   </Box>
                 ) : (
-                  <Stack space="space.200">
+                  <Stack space="space.200" grow="fill" alignInline="stretch">
                     {pendingItems.map((item) => {
                       const sourceInfo = SOURCE_META[item.sourceTool] || SOURCE_META.manual;
                       const confidenceInfo =
@@ -1613,39 +1897,77 @@ const App = () => {
                           'Matched Jira issue';
 
                       const rawBody = commentDrafts[item.id] ?? item.proposedComment ?? '';
-                      const bodyLines = splitReadableLines(rawBody);
+                      const selectedActionOption =
+                        MATCHED_ACTION_OPTIONS.find((opt) => opt.value === effectiveAction) ||
+                        MATCHED_ACTION_OPTIONS[2];
+                      const isEvidenceOpen = Boolean(expandedEvidenceIds[item.id]);
+                      const cardTitle = isCreateTicket
+                        ? titleDrafts[item.id] ?? item.proposedTitle ?? ''
+                        : fullTitle;
+                      const titleTooLong =
+                        isCreateTicket && cardTitle.length > JIRA_SUMMARY_MAX_LENGTH;
 
                       const isBusy = Boolean(busyCardIds[item.id]) || approvingAll || dismissingAll;
 
                       return (
                         <Box key={item.id} xcss={proposalCardStyles}>
-                          <Stack space="space.150">
-                            {/* Top Row: Clear badges + primary actions */}
-                            <Inline spread="space-between" alignBlock="center" shouldWrap>
-                              <Inline space="space.100" alignBlock="center" shouldWrap>
-                                <Lozenge appearance={sourceInfo.appearance}>
-                                  {sourceInfo.label}
-                                </Lozenge>
-                                <Lozenge appearance={confidenceInfo.appearance}>
-                                  {confidenceInfo.label}
-                                </Lozenge>
-                                <Lozenge appearance={actionInfo.appearance}>
-                                  {actionInfo.label}
-                                </Lozenge>
-                              </Inline>
+                          <Stack space="space.200" grow="fill" alignInline="stretch">
+                            {/* Row 1: Ticket / Task Title + Primary Approve/Dismiss Actions */}
+                            <Inline spread="space-between" alignBlock="start" shouldWrap>
+                              <Stack space="space.100">
+                                {isCreateTicket ? (
+                                  <Inline space="space.100" alignBlock="center" shouldWrap>
+                                    <Lozenge appearance="discovery">New Task</Lozenge>
+                                    <Heading as="h3" size="small">
+                                      {fullTitle}
+                                    </Heading>
+                                  </Inline>
+                                ) : (
+                                  <Inline space="space.100" alignBlock="center" shouldWrap>
+                                    <Code>{selectedTicketKey}</Code>
+                                    <Heading as="h3" size="small">
+                                      {fullTitle}
+                                    </Heading>
+                                  </Inline>
+                                )}
+
+                                <Inline space="space.100" alignBlock="center" shouldWrap>
+                                  {!isCreateTicket && liveTicket?.status && (
+                                    <Inline space="space.075" alignBlock="center">
+                                      <Lozenge appearance="neutral">{liveTicket.status}</Lozenge>
+                                      {actionInfo.targetLabel ? (
+                                        <Inline space="space.075" alignBlock="center">
+                                          <Text color="color.text.subtle">→</Text>
+                                          <Lozenge appearance={actionInfo.appearance}>
+                                            {actionInfo.targetLabel}
+                                          </Lozenge>
+                                        </Inline>
+                                      ) : (
+                                        <Text size="small" color="color.text.subtle">
+                                          (status unchanged)
+                                        </Text>
+                                      )}
+                                    </Inline>
+                                  )}
+                                  <Lozenge appearance={sourceInfo.appearance}>
+                                    {sourceInfo.label}
+                                  </Lozenge>
+                                  <Lozenge appearance={confidenceInfo.appearance}>
+                                    {confidenceInfo.label}
+                                  </Lozenge>
+                                </Inline>
+                              </Stack>
 
                               <ButtonGroup label={`Actions for ${fullTitle}`}>
                                 <Button
                                   appearance="default"
-                                  spacing="compact"
                                   isDisabled={isBusy}
-                                  onClick={() => openTicketPreview(item.id, 'preview')}
+                                  onClick={() => openTicketPreview(item.id)}
                                 >
                                   Preview & Edit
                                 </Button>
                                 <Button
                                   appearance="subtle"
-                                  spacing="compact"
                                   isDisabled={isBusy}
                                   onClick={() => handleDismissCard(item)}
                                 >
@@ -1653,7 +1975,6 @@ const App = () => {
                                 </Button>
                                 <LoadingButton
                                   appearance="primary"
-                                  spacing="compact"
                                   isLoading={isBusy}
                                   onClick={() => handleApproveCard(item)}
                                 >
@@ -1662,70 +1983,116 @@ const App = () => {
                               </ButtonGroup>
                             </Inline>
 
-                            {/* Ticket / Task Title + Status Transition */}
-                            <Stack space="space.075">
-                              {isCreateTicket ? (
-                                <Inline space="space.100" alignBlock="center" shouldWrap>
-                                  <Lozenge appearance="discovery">New Task</Lozenge>
-                                  <Heading as="h3" size="small">
-                                    {fullTitle}
-                                  </Heading>
-                                </Inline>
-                              ) : (
-                                <Inline space="space.100" alignBlock="center" shouldWrap>
-                                  <Code>{selectedTicketKey}</Code>
-                                  <Heading as="h3" size="small">
-                                    {fullTitle}
-                                  </Heading>
-                                </Inline>
-                              )}
-
-                              {!isCreateTicket && liveTicket?.status && (
-                                <Inline space="space.075" alignBlock="center" shouldWrap>
+                            {/* Row 2: New task title input OR status override */}
+                            {isCreateTicket ? (
+                              <Stack space="space.050">
+                                <Inline spread="space-between" alignBlock="center">
+                                  <Label labelFor={`title-${item.id}`}>New Jira Task title</Label>
                                   <Text size="small" color="color.text.subtle">
-                                    Status:
+                                    {`${cardTitle.length} / ${JIRA_SUMMARY_MAX_LENGTH}`}
                                   </Text>
-                                  <Lozenge appearance="neutral">{liveTicket.status}</Lozenge>
-                                  {actionInfo.targetLabel ? (
-                                    <Inline space="space.075" alignBlock="center">
-                                      <Text size="small" color="color.text.subtle">
-                                        →
-                                      </Text>
-                                      <Lozenge appearance={actionInfo.appearance}>
-                                        {actionInfo.targetLabel}
-                                      </Lozenge>
-                                    </Inline>
-                                  ) : (
-                                    <Text size="small" color="color.text.subtle">
-                                      (unchanged)
-                                    </Text>
-                                  )}
                                 </Inline>
-                              )}
-                            </Stack>
-
-                            {/* Full Readable Content (unclipped line-by-line) */}
-                            <Stack space="space.075">
-                              {bodyLines.length > 0 ? (
-                                bodyLines.map((line, idx) => (
-                                  <Text key={`${item.id}-line-${idx}`}>{line}</Text>
-                                ))
-                              ) : (
-                                <Text color="color.text.subtle">No description provided yet.</Text>
-                              )}
-                            </Stack>
-
-                            {/* Optional Commit / PR link */}
-                            {item.commitUrl && (
-                              <Inline space="space.075" alignBlock="center">
-                                <Text size="small" weight="semibold" color="color.text.subtle">
-                                  Commit / PR:
-                                </Text>
-                                <Link href={item.commitUrl} openNewTab>
-                                  {item.commitUrl}
-                                </Link>
-                              </Inline>
+                                <Textfield
+                                  id={`title-${item.id}`}
+                                  maxLength={JIRA_SUMMARY_MAX_LENGTH}
+                                  isInvalid={titleTooLong}
+                                  value={cardTitle}
+                                  onChange={(e) =>
+                                    setTitleDrafts((prev) => ({
+                                      ...prev,
+                                      [item.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Short title for the new Jira Task"
+                                />
+                              </Stack>
+                            ) : (
+                              <Box xcss={actionSelectWrapperStyles}>
+                                <Stack space="space.050">
+                                  <Label labelFor={`action-${item.id}`}>
+                                    Status update on Approve
+                                  </Label>
+                                  <Select
+                                    inputId={`action-${item.id}`}
+                                    spacing="compact"
+                                    isDisabled={isBusy}
+                                    options={MATCHED_ACTION_OPTIONS}
+                                    value={selectedActionOption}
+                                    onChange={(opt) => {
+                                      if (!opt?.value) return;
+                                      setActionOverrides((prev) => ({
+                                        ...prev,
+                                        [item.id]: opt.value,
+                                      }));
+                                    }}
+                                  />
+                                </Stack>
+                              </Box>
                             )}
+
+                            {/* Row 3: Editable Jira comment / description */}
+                            <Stack space="space.050">
+                              <Label labelFor={`comment-${item.id}`}>
+                                {isCreateTicket
+                                  ? 'New ticket description'
+                                  : 'Comment to post in Jira'}
+                              </Label>
+                              <TextArea
+                                id={`comment-${item.id}`}
+                                minimumRows={3}
+                                value={rawBody}
+                                onChange={(e) =>
+                                  setCommentDrafts((prev) => ({
+                                    ...prev,
+                                    [item.id]: e.target.value,
+                                  }))
+                                }
+                              />
+                            </Stack>
+
+                            {/* Row 4: Commit link + AI evidence */}
+                            <Inline spread="space-between" alignBlock="center" shouldWrap>
+                              {item.commitUrl ? (
+                                <Inline space="space.075" alignBlock="center">
+                                  <Text size="small" weight="semibold" color="color.text.subtle">
+                                    Commit / PR:
+                                  </Text>
+                                  <Link href={item.commitUrl} openNewTab>
+                                    {item.commitUrl}
+                                  </Link>
+                                </Inline>
+                              ) : (
+                                <Text size="small" color="color.text.subtle">
+                                  No commit link attached
+                                </Text>
+                              )}
+
+                              {item.evidenceQuote ? (
+                                <Button
+                                  appearance="subtle"
+                                  spacing="compact"
+                                  onClick={() =>
+                                    setExpandedEvidenceIds((prev) => ({
+                                      ...prev,
+                                      [item.id]: !prev[item.id],
+                                    }))
+                                  }
+                                >
+                                  {isEvidenceOpen ? 'Hide AI evidence' : 'Show AI evidence'}
+                                </Button>
+                              ) : null}
+                            </Inline>
+
+                            {isEvidenceOpen && item.evidenceQuote ? (
+                              <Box xcss={evidenceBoxStyles}>
+                                <Stack space="space.050">
+                                  <Text size="small" weight="semibold" color="color.text.subtle">
+                                    Evidence from AI session
+                                  </Text>
+                                  <Text>{item.evidenceQuote}</Text>
+                                </Stack>
+                              </Box>
+                            ) : null}
                           </Stack>
                         </Box>
                       );
@@ -1953,7 +2320,69 @@ const App = () => {
                       </Stack>
                     </Box>
 
-                    {/* Section 2: Delivery Channel (Optional Webhook) */}
+                    {/* Section 2: Desktop push so the reminder reaches the IDE */}
+                    <Box xcss={modalPreviewSectionStyles}>
+                      <Stack space="space.150">
+                        <Inline spread="space-between" alignBlock="center" shouldWrap>
+                          <Stack space="space.050">
+                            <Text size="small" weight="semibold" color="color.text.subtle">
+                              Desktop push
+                            </Text>
+                            <Text color="color.text.subtle">
+                              Get a notification even while you are coding. The push includes an Open Daily Sync button.
+                            </Text>
+                          </Stack>
+                          <Toggle
+                            id="reminder-push-toggle"
+                            label="Enable desktop push"
+                            isChecked={pushEnabled}
+                            onChange={() => setPushEnabled((prev) => !prev)}
+                          />
+                        </Inline>
+
+                        {pushEnabled ? (
+                          <Stack space="space.100">
+                            <HelperMessage>
+                              1. Open the subscribe page and allow notifications, or install the ntfy app. 2. Keep that subscription on this computer. 3. Send a test push to confirm the Open Daily Sync button.
+                            </HelperMessage>
+                            {ntfyTopic ? (
+                              <Text size="small">
+                                Push topic: <Code>{ntfyTopic}</Code>
+                              </Text>
+                            ) : (
+                              <HelperMessage>
+                                Save reminder settings once to create your private push topic.
+                              </HelperMessage>
+                            )}
+                            <Inline space="space.100" shouldWrap>
+                              {ntfySubscribeUrl ? (
+                                <LinkButton
+                                  appearance="default"
+                                  href={ntfySubscribeUrl}
+                                  target="_blank"
+                                >
+                                  Subscribe to push
+                                </LinkButton>
+                              ) : null}
+                              <LoadingButton
+                                appearance="primary"
+                                isLoading={sendingTestPush}
+                                isDisabled={!reminderEnabled}
+                                onClick={handleSendTestPush}
+                              >
+                                Send test push
+                              </LoadingButton>
+                            </Inline>
+                          </Stack>
+                        ) : (
+                          <HelperMessage>
+                            Desktop push is off. The in-Jira banner still appears when Daily Sync is open.
+                          </HelperMessage>
+                        )}
+                      </Stack>
+                    </Box>
+
+                    {/* Section 3: Delivery Channel (Optional Webhook) */}
                     <Stack space="space.050">
                       <Label labelFor="reminder-webhook-input">
                         Teams / Slack Webhook URL (optional)
@@ -1965,7 +2394,7 @@ const App = () => {
                         onChange={(e) => setWebhookUrl(e.target.value)}
                       />
                       <HelperMessage>
-                        Leave blank for an in-Jira banner only, or paste a Slack or Microsoft Teams incoming webhook URL.
+                        Optional extra channel. Slack and Teams messages also include an Open Daily Sync button.
                       </HelperMessage>
                     </Stack>
 
@@ -2073,13 +2502,15 @@ const App = () => {
           </TabPanel>
         </Tabs>
 
-        {/* Full Ticket / Update Preview Modal */}
+        {/* Full Ticket / Update Preview Modal, or unsaved-changes confirmation */}
         <ModalTransition>
-          {previewItem
-            ? renderTicketPreviewModal()
-            : ticketDetailsKey
-              ? renderOpenTicketDetailsModal()
-              : null}
+          {unsavedClosePrompt && previewItem
+            ? renderUnsavedClosePrompt()
+            : previewItem
+              ? renderTicketPreviewModal()
+              : ticketDetailsKey
+                ? renderOpenTicketDetailsModal()
+                : null}
         </ModalTransition>
       </Stack>
     </Box>

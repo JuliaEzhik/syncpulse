@@ -7,7 +7,9 @@
  * - Indexed project keys with reminder configs: `settings:reminder-projects`
  * - Daily reminder due banner state: `reminder:due:<projectKey>:<YYYY-MM-DD>`
  */
+import { randomBytes } from 'crypto';
 import { kvs, WhereConditions } from '@forge/kvs';
+import { isValidNtfyTopic } from './reminderPush';
 
 export const ALLOWED_SOURCES = ['copilot', 'cursor', 'claude', 'manual', 'other'];
 export const ALLOWED_ACTIONS = [
@@ -458,6 +460,10 @@ export async function getReminderSettingsRecord(projectKey) {
       timezoneOffsetMinutes: 0,
       webhookUrl: '',
       days: [...ALL_REMINDER_DAYS],
+      pushEnabled: true,
+      ntfyTopic: '',
+      dailySyncUrl: '',
+      siteUrl: '',
       updatedAt: null,
     };
   }
@@ -465,7 +471,24 @@ export async function getReminderSettingsRecord(projectKey) {
   return {
     ...stored,
     days: normalizeReminderDays(stored.days),
+    pushEnabled: stored.pushEnabled !== false,
+    ntfyTopic: isValidNtfyTopic(stored.ntfyTopic) ? stored.ntfyTopic : '',
+    dailySyncUrl: String(stored.dailySyncUrl || ''),
+    siteUrl: String(stored.siteUrl || ''),
   };
+}
+
+function createNtfyTopic() {
+  return `syncpulse-${randomBytes(12).toString('hex')}`;
+}
+
+function sanitizeDailySyncUrl(value) {
+  const url = String(value || '').trim();
+  if (!url) return '';
+  if (!/^https:\/\/[a-z0-9.-]+\.atlassian\.net\/.+/i.test(url)) {
+    return '';
+  }
+  return url.slice(0, 500);
 }
 
 /**
@@ -489,6 +512,18 @@ export async function saveReminderSettingsRecord(projectKey, input) {
     throw new Error('Select at least one reminder day.');
   }
 
+  const existing = (await kvs.get(`settings:reminder:${safeProject}`)) || {};
+  const pushEnabled = input?.pushEnabled === undefined ? existing.pushEnabled !== false : Boolean(input.pushEnabled);
+  const existingTopic = isValidNtfyTopic(existing.ntfyTopic) ? existing.ntfyTopic : '';
+  const ntfyTopic = existingTopic || createNtfyTopic();
+  const dailySyncUrl =
+    sanitizeDailySyncUrl(input?.dailySyncUrl) ||
+    sanitizeDailySyncUrl(existing.dailySyncUrl);
+  const siteUrl = String(input?.siteUrl || existing.siteUrl || '')
+    .trim()
+    .replace(/\/$/, '')
+    .slice(0, 200);
+
   const record = {
     projectKey: safeProject,
     enabled: Boolean(input?.enabled),
@@ -501,6 +536,10 @@ export async function saveReminderSettingsRecord(projectKey, input) {
         : 0,
     webhookUrl,
     days,
+    pushEnabled,
+    ntfyTopic,
+    dailySyncUrl,
+    siteUrl,
     updatedAt: new Date().toISOString(),
   };
 
@@ -512,6 +551,21 @@ export async function saveReminderSettingsRecord(projectKey, input) {
   await kvs.set(REMINDER_PROJECTS_INDEX_KEY, nextIndex);
 
   return record;
+}
+
+/**
+ * Ensures an existing reminder record has a desktop-push topic so scheduled
+ * reminders can notify the reviewer even if they saved settings before push existed.
+ */
+export async function ensureReminderPushSettings(projectKey) {
+  const current = await getReminderSettingsRecord(projectKey);
+  if (isValidNtfyTopic(current.ntfyTopic)) {
+    return current;
+  }
+  return await saveReminderSettingsRecord(projectKey, {
+    ...current,
+    pushEnabled: current.pushEnabled !== false,
+  });
 }
 
 /**

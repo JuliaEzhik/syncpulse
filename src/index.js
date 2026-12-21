@@ -19,6 +19,7 @@ import {
   addIssueComment,
   createProjectTask,
   fetchActiveTickets,
+  fetchIssueDetails,
   normalizeOptionalProjectKey,
   sanitizeIssueKey,
   sanitizeProjectKey,
@@ -44,9 +45,11 @@ import {
 } from './lib/storage';
 import {
   buildDataEngineerDemoProposals,
+  classifyProposedAction,
   extractCommitUrl,
   extractSummaryBullets,
   formatBulletSummary,
+  isSupportingDetailChunk,
   parseChatSummaryToProposals,
   pickBestUntrackedTitle,
   pickStrongerAction,
@@ -138,6 +141,44 @@ async function syncWorkSession(
     // Consolidate untracked work: keep AT MOST ONE pending `create_ticket` suggestion per
     // project/day with clean bullet points summarizing everything done outside existing tickets.
     if (proposal.proposedAction === 'create_ticket' || !proposal.matchedTicketKey) {
+      // If a follow-up sync contains ONLY operational deploy/verification lines and there is
+      // already a pending matched ticket today, fold those deploy notes into that ticket
+      // instead of creating an unrelated New Task.
+      const proposalBullets = extractSummaryBullets(
+        proposal.proposedComment || proposal.evidenceQuote || ''
+      );
+      const isDeployOnlyUpdate =
+        proposalBullets.length > 0 &&
+        proposalBullets.every((line) => isSupportingDetailChunk(line));
+      const existingMatchedPending = existingPending
+        .filter((u) => u.proposedAction !== 'create_ticket' && Boolean(u.matchedTicketKey))
+        .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+
+      if (isDeployOnlyUpdate && existingMatchedPending.length > 0) {
+        const target = existingMatchedPending[0];
+        const mergedBullets = extractSummaryBullets(
+          [target.proposedComment || '', proposal.proposedComment || ''].join('\n')
+        );
+        const mergedComment = formatBulletSummary(mergedBullets, 6) || target.proposedComment;
+        const mergedAction = pickStrongerAction(
+          target.proposedAction,
+          classifyProposedAction(mergedBullets.join(' '), true)
+        );
+        const updated = await updateProposalRecord({
+          ...target,
+          sourceTool: proposal.sourceTool || target.sourceTool,
+          proposedAction: mergedAction,
+          proposedComment: mergedComment.slice(0, 1000),
+          evidenceQuote: mergedBullets.join(' ').slice(0, 240) || target.evidenceQuote,
+          commitUrl: proposal.commitUrl || target.commitUrl || null,
+        });
+        const remaining = existingPending.filter((u) => u.id !== target.id);
+        remaining.push(updated);
+        existingByProject.set(resolvedProject, remaining);
+        created.push(updated);
+        continue;
+      }
+
       const existingUntracked = existingPending.filter(
         (u) => u.proposedAction === 'create_ticket' || !u.matchedTicketKey
       );
@@ -441,6 +482,8 @@ async function applyApprovedUpdate(
 
   if (!effectiveTicketKey) {
     effectiveAction = 'create_ticket';
+  } else if (effectiveAction === 'create_ticket') {
+    effectiveAction = 'comment_only';
   }
 
   const effectiveComment = String(
@@ -977,6 +1020,14 @@ resolver.define('approveAll', async (req) => {
     failed,
     results,
   };
+});
+
+/**
+ * Loads full Jira ticket details (including ADF description) for Open Tickets preview.
+ */
+resolver.define('getTicketDetails', async (req) => {
+  const ticketKey = sanitizeIssueKey(req?.payload?.ticketKey);
+  return fetchIssueDetails(ticketKey, { allowAppFallback: false });
 });
 
 /**

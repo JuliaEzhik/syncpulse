@@ -652,3 +652,39 @@ export async function createProjectTask(
     issueKey: created?.key || null,
   };
 }
+
+/**
+ * Loads one Jira issue with its full ADF description so the Daily Sync UI can
+ * preview what the ticket is about. Uses asUser() so Jira permissions apply.
+ */
+export async function fetchIssueDetails(issueKey, { allowAppFallback = false } = {}) {
+  const safeIssueKey = sanitizeIssueKey(issueKey);
+  const response = await requestJiraWithAuth(
+    route`/rest/api/3/issue/${safeIssueKey}?fields=summary,description,status,labels,assignee,issuetype,priority,project`,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    },
+    { allowAppFallback }
+  );
+
+  if (!response.ok) {
+    const bodyText = await response.text();
+    throw new Error(
+      `Failed to load ${safeIssueKey} (${response.status}): ${bodyText.slice(0, 240)}`
+    );
+  }
+
+  const issue = await response.json();
+  const fields = issue?.fields || {};
+  const mapped = mapJiraIssue(issue);
+  const descriptionAdf =
+    fields.description && fields.description.type === 'doc' ? fields.description : null;
+
+  return {
+    ...mapped,
+    description: adfToPlainText(fields.description),
+    descriptionAdf,
+    priority: fields.priority?.name || null,
+  };
+}

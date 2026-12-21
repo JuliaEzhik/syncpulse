@@ -23,6 +23,9 @@ const GENERIC_TECH_WORDS = new Set([
   'snowflake', 'warehouse', 'database', 'table', 'data', 'model', 'pipeline',
   'service', 'server', 'cloud', 'api', 'query', 'test', 'tests', 'bug', 'fix',
   'fixed', 'issue', 'error', 'logs', 'prod', 'production', 'staging',
+  'frontend', 'backend', 'mobile', 'web', 'app', 'client', 'deploy', 'deployed',
+  'deployment', 'bundle', 'live', 'image', 'revision', 'docker', 'build', 'unit',
+  'vitest', 'eslint', 'jest', 'pytest', 'verify', 'verified',
 ]);
 
 // Recognized domain tool & artifact terms that get boosted when BOTH work item & ticket mention them
@@ -57,10 +60,10 @@ const COMMIT_OR_PR_URL_REGEX =
 const NOISE_METADATA_REGEX =
   /^(?:no\s+(?:git\s+)?commit(?:\s+or\s+deploy|\s+yet|\s+made)?|no\s+(?:pr|pull\s+request|deploy|deployment|changes?\s+committed)(?:\s+yet)?|not\s+(?:committed|pushed|deployed)\s+yet|none|n\/a)\.?$/i;
 
-// Supporting operational detail lines (deploys, image tags, verification notes)
+// Supporting operational detail lines (deploys, image tags, verification notes, test runs)
 // that belong as bullets inside a work summary rather than standalone Jira tasks or titles
 const SUPPORTING_DETAIL_REGEX =
-  /^(?:verified\b|tested\b|all\s+tests?\s+pass|deployed\b|pushed\b|frontend\s+image\b|backend\s+image\b|docker\s+image\b|image\s*[: ]|build\s+(?:tag|id)\b|cloud\s+run\b|commit\s*[: ]|pr\s*#?\d+)/i;
+  /^(?:verified\b|tested\b|all\s+tests?\s+pass|added\s+(?:unit\s+|integration\s+)?tests?\b|deployed\b|pushed\b|frontend\s+image\b|backend\s+image\b|docker\s+image\b|image\s*[: ]|build\s+(?:tag|id)\b|cloud\s+run\b|commit\s*[: ]|pr\s*#?\d+)/i;
 
 const ACTION_PRIORITY = {
   transition_done: 3,
@@ -139,6 +142,24 @@ const TECHNICAL_ENTITY_REGEX =
   /\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+|[a-z0-9_-]+\.(?:sql|py|js|jsx|ts|tsx|yml|yaml|dbt))\b/gi;
 
 /**
+ * Lightweight English stemmer for matching singular/plural & common verb forms
+ * (e.g. "trips" -> "trip", "refreshes" -> "refresh", "polling" -> "poll").
+ */
+function normalizeTokenStem(word) {
+  if (!word || word.length < 4) return word;
+  if (word.endsWith('ies') && word.length > 5) return `${word.slice(0, -3)}y`;
+  if (word.endsWith('ing') && word.length > 6) return word.slice(0, -3);
+  if (word.endsWith('es') && /(?:sh|ch|x|z|s)es$/.test(word) && word.length > 5) {
+    return word.slice(0, -2);
+  }
+  if (word.endsWith('ed') && word.length > 5) return word.slice(0, -2);
+  if (word.endsWith('s') && !word.endsWith('ss') && word.length > 4) {
+    return word.slice(0, -1);
+  }
+  return word;
+}
+
+/**
  * Extracts normalized technical entities, domain tools, and content tokens from text.
  */
 function extractFeatures(text) {
@@ -146,7 +167,13 @@ function extractFeatures(text) {
 
   const entities = new Set();
   for (const match of raw.matchAll(TECHNICAL_ENTITY_REGEX)) {
-    entities.add(match[1].toLowerCase());
+    const ent = match[1].toLowerCase();
+    entities.add(ent);
+    // Normalize test filenames (e.g. PersonalAccountCustomer.test.jsx -> personalaccountcustomer.jsx)
+    const withoutTest = ent.replace(/\.(?:test|spec)\./, '.');
+    if (withoutTest !== ent) {
+      entities.add(withoutTest);
+    }
   }
 
   const tools = new Set();
@@ -168,11 +195,19 @@ function extractFeatures(text) {
 
   for (const word of words) {
     tokens.add(word);
+    const stem = normalizeTokenStem(word);
+    if (stem && stem.length >= 3 && !STOP_WORDS.has(stem)) {
+      tokens.add(stem);
+    }
     // Also index sub-parts of snake_case identifiers (e.g., fct_orders -> orders)
     if (word.includes('_')) {
       for (const part of word.split('_')) {
         if (part.length >= 3 && !STOP_WORDS.has(part)) {
           tokens.add(part);
+          const partStem = normalizeTokenStem(part);
+          if (partStem && partStem.length >= 3 && !STOP_WORDS.has(partStem)) {
+            tokens.add(partStem);
+          }
         }
       }
     }
@@ -342,16 +377,33 @@ export function matchChunkToTickets(
   }
 
   // 2. Semantic score across ticket summary, description, and labels
-  const chunkFeatures = extractFeatures(chunk);
-  const scored = tickets
-    .map((ticket) => {
-      const ticketText = `${ticket.summary || ''} ${ticket.description || ''} ${(ticket.labels || []).join(' ')}`;
-      const ticketFeatures = extractFeatures(ticketText);
+  // Down-weight broad project/product tokens that appear across most open tickets (e.g. app/repo names)
+  const ticketFeatureEntries = tickets.map((ticket) => {
+    const ticketText = `${ticket.summary || ''} ${ticket.description || ''} ${(ticket.labels || []).join(' ')}`;
+    return {
+      ticket,
+      ticketText,
+      features: extractFeatures(ticketText),
+    };
+  });
 
+  const tokenDocFreq = new Map();
+  for (const entry of ticketFeatureEntries) {
+    for (const token of entry.features.tokens) {
+      tokenDocFreq.set(token, (tokenDocFreq.get(token) || 0) + 1);
+    }
+  }
+  const ubiquitousThreshold =
+    tickets.length >= 4 ? Math.max(3, Math.ceil(tickets.length * 0.5)) : Infinity;
+
+  const chunkFeatures = extractFeatures(chunk);
+  const scored = ticketFeatureEntries
+    .map(({ ticket, ticketText, features: ticketFeatures }) => {
       let score = 0;
       const matchedEntities = [];
       const matchedTools = [];
       const matchedTokens = [];
+      let specificTokenMatches = 0;
 
       // High-signal technical entity matches (table names, dbt models, filenames)
       for (const entity of chunkFeatures.entities) {
@@ -364,10 +416,17 @@ export function matchChunkToTickets(
         }
       }
 
-      // Penalize conflicting technical entities (e.g., revenue_mart_daily vs dim_customer)
+      // Penalize conflicting snake_case data entities (e.g., revenue_mart_daily vs dim_customer),
+      // but do NOT penalize newly added helper code files (e.g., tripSync.js vs PersonalAccountCustomer.jsx).
+      const chunkDataEntities = Array.from(chunkFeatures.entities).filter((e) =>
+        e.includes('_')
+      );
+      const ticketDataEntities = Array.from(ticketFeatures.entities).filter((e) =>
+        e.includes('_')
+      );
       if (
-        chunkFeatures.entities.size > 0 &&
-        ticketFeatures.entities.size > 0 &&
+        chunkDataEntities.length > 0 &&
+        ticketDataEntities.length > 0 &&
         matchedEntities.length === 0
       ) {
         score -= 4;
@@ -384,7 +443,11 @@ export function matchChunkToTickets(
       // Content token overlap
       for (const token of chunkFeatures.tokens) {
         if (ticketFeatures.tokens.has(token)) {
-          score += GENERIC_TECH_WORDS.has(token) ? 1 : 2.5;
+          const isGeneric =
+            GENERIC_TECH_WORDS.has(token) ||
+            (tokenDocFreq.get(token) || 0) >= ubiquitousThreshold;
+          score += isGeneric ? 0.75 : 2.5;
+          if (!isGeneric) specificTokenMatches += 1;
           matchedTokens.push(token);
         }
       }
@@ -395,9 +458,17 @@ export function matchChunkToTickets(
         matchedEntities,
         matchedTools,
         matchedTokens,
+        specificTokenMatches,
       };
     })
-    .filter((entry) => entry.score >= 4.5)
+    // Require real semantic signal: either an entity/tool match, >= 2 specific tokens, or strong score
+    .filter(
+      (entry) =>
+        entry.score >= 4.5 &&
+        (entry.matchedEntities.length > 0 ||
+          entry.matchedTools.length > 0 ||
+          entry.specificTokenMatches >= 2)
+    )
     // Gentle tie-breaker for tickets assigned to the current developer ONLY after real semantic overlap
     .map((entry) => ({
       ...entry,
@@ -502,10 +573,28 @@ export function parseChatSummaryToProposals(
   if (chunks.length === 0) return [];
 
   const sessionCommitUrl = commitUrl || extractCommitUrl(workSummary);
+  const ticketByKey = new Map(
+    (Array.isArray(openTickets) ? openTickets : []).map((t) => [
+      String(t.key || '').toUpperCase(),
+      t,
+    ])
+  );
   const matchedByKey = new Map();
   const unmatchedChunks = [];
+  const supportingChunks = [];
 
   for (const chunk of chunks) {
+    // Supporting operational lines (deploys, image tags, verification, unit test runs)
+    // should NEVER match an unrelated ticket on generic words like "frontend" unless
+    // the line explicitly names an open Jira key (e.g. DP-8).
+    const explicitKeyMatches = Array.from(chunk.matchAll(JIRA_KEY_REGEX)).filter((m) =>
+      ticketByKey.has(m[1].toUpperCase())
+    );
+    if (isSupportingDetailChunk(chunk) && explicitKeyMatches.length === 0) {
+      supportingChunks.push(chunk);
+      continue;
+    }
+
     const result = matchChunkToTickets(
       chunk,
       openTickets,
@@ -538,26 +627,21 @@ export function parseChatSummaryToProposals(
   }
 
   const proposals = [];
-
-  // If at least one ticket matched and ALL unmatched lines are just supporting deploy/
-  // verification/image details, fold them into the primary matched ticket so we don't
-  // spawn a spurious "Create ticket" card.
   const matchedList = Array.from(matchedByKey.values());
-  let remainingUnmatched = unmatchedChunks;
+  let remainingUnmatched = [...unmatchedChunks];
 
-  if (
-    matchedList.length > 0 &&
-    unmatchedChunks.length > 0 &&
-    unmatchedChunks.every((c) => isSupportingDetailChunk(c))
-  ) {
+  // Fold supporting deploy / verification / test lines into the matched ticket
+  // from the same session (never letting them spawn an unrelated ticket or New Task).
+  if (matchedList.length > 0 && supportingChunks.length > 0) {
     const primary = matchedList[0];
-    primary._chunks.push(...unmatchedChunks);
+    primary._chunks.push(...supportingChunks);
     const combinedText = primary._chunks.join(' ');
     primary.proposedAction = pickStrongerAction(
       primary.proposedAction,
       classifyProposedAction(combinedText, true)
     );
-    remainingUnmatched = [];
+  } else if (supportingChunks.length > 0) {
+    remainingUnmatched.push(...supportingChunks);
   }
 
   for (const item of matchedList) {
